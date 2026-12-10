@@ -18983,7 +18983,8 @@ mod pr10_tests {
 
 /// NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2} on an NVENC_SW_SESSION object: stock
 /// 580.178.04 returns OK up to 60 timestamps and INVALID_ARGUMENT above, or when UPDATE_INFO's
-/// buffer pointer and count are not both zero or both non-zero.
+/// buffer pointer and count are not both zero or both non-zero. That pairing and the 1 MiB
+/// cap are checked at the embedded copy-in, before the object is looked up.
 #[test]
 fn nvenc_sw_session_update_info_is_accepted_like_stock() {
     let mut node = Box::new(Node::new());
@@ -19005,19 +19006,25 @@ fn nvenc_sw_session_update_info_is_accepted_like_stock() {
     let legacy = super::ctrl_ext10::CMD_CLS_A0BC_0101;
     let v2 = super::ctrl_ext10::CMD_CLS_A0BC_0102;
     // +0x18 is the legacy buffer pointer and V2's first inline timestamp
-    for (cmd, size, entries, buffer, expected) in [
-        (legacy, 32, 60u32, 0x2000u64, status::OK),
-        (legacy, 32, 61, 0x2000, status::INVALID_ARGUMENT),
-        (legacy, 32, 0, 0, status::OK),
-        (legacy, 32, 1, 0, status::INVALID_ARGUMENT),
-        (legacy, 32, 0, 0x2000, status::INVALID_ARGUMENT),
-        (v2, 984, 60, 0, status::OK),
-        (v2, 984, 61, 0, status::INVALID_ARGUMENT),
-        (v2, 984, 0, 0x2000, status::OK),
+    for (object, cmd, size, entries, buffer, expected) in [
+        (session, legacy, 32, 60u32, 0x2000u64, status::OK),
+        (session, legacy, 32, 61, 0x2000, status::INVALID_ARGUMENT),
+        (session, legacy, 32, 0, 0, status::OK),
+        (session, legacy, 32, 1, 0, status::INVALID_ARGUMENT),
+        (session, legacy, 32, 0, 0x2000, status::INVALID_ARGUMENT),
+        (session, v2, 984, 60, 0, status::OK),
+        (session, v2, 984, 61, 0, status::INVALID_ARGUMENT),
+        (session, v2, 984, 0, 0x2000, status::OK),
+        (0xbad, legacy, 32, 1, 0, status::INVALID_ARGUMENT),
+        (0xbad, legacy, 32, 0, 0x2000, status::INVALID_ARGUMENT),
+        (0xbad, legacy, 32, 0x10001, 0x2000, status::INVALID_ARGUMENT),
+        (0xbad, legacy, 32, 0, 0, status::OBJECT_NOT_FOUND),
+        (0xbad, legacy, 32, 61, 0x2000, status::OBJECT_NOT_FOUND),
+        (0xbad, v2, 984, 0, 0x2000, status::OBJECT_NOT_FOUND),
     ] {
         let mut req = [0u8; 0x20];
         req[0..4].copy_from_slice(&client.to_le_bytes());
-        req[4..8].copy_from_slice(&session.to_le_bytes());
+        req[4..8].copy_from_slice(&object.to_le_bytes());
         req[8..12].copy_from_slice(&cmd.to_le_bytes());
         req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
         req[24..28].copy_from_slice(&(size as u32).to_le_bytes());
@@ -19029,7 +19036,7 @@ fn nvenc_sw_session_update_info_is_accepted_like_stock() {
         assert_eq!(
             word(&top, 28),
             expected.0,
-            "{cmd:#x} with {entries} entries at {buffer:#x}"
+            "{cmd:#x} on {object:#x} with {entries} entries at {buffer:#x}"
         );
         // the adapter copies the timestamps back out only after OK
         assert_eq!(Node::nested_copy_out(&top), expected == status::OK);
