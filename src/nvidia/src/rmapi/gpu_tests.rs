@@ -18980,3 +18980,47 @@ mod pr10_tests {
         );
     }
 }
+
+/// NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2} on an NVENC_SW_SESSION object: stock
+/// 580.178.04 returns OK up to 60 timestamps and INVALID_ARGUMENT above.
+#[test]
+fn nvenc_sw_session_update_info_is_accepted_like_stock() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(res, 0);
+    let (res, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(res, 0);
+    let (res, session) = alloc(&mut node, &who, subdevice, CLASS_NVENC_SW_SESSION, &[0; 20]);
+    assert_eq!(res, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for (cmd, size) in [
+        (super::ctrl_ext10::CMD_CLS_A0BC_0101, 32),
+        (super::ctrl_ext10::CMD_CLS_A0BC_0102, 984),
+    ] {
+        for (entries, expected) in [(60u32, status::OK), (61, status::INVALID_ARGUMENT)] {
+            let mut req = [0u8; 0x20];
+            req[0..4].copy_from_slice(&client.to_le_bytes());
+            req[4..8].copy_from_slice(&session.to_le_bytes());
+            req[8..12].copy_from_slice(&cmd.to_le_bytes());
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+            let mut params = std::vec![0u8; size];
+            params[16..20].copy_from_slice(&entries.to_le_bytes());
+            let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+            assert_eq!(rc, 0);
+            assert_eq!(
+                word(&top, 28),
+                expected.0,
+                "{cmd:#x} with {entries} entries"
+            );
+        }
+    }
+}
