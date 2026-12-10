@@ -4375,6 +4375,12 @@ pub const fn is_turing_compressible_kind(kind: u8) -> bool {
     matches!(kind, 0x08..=0x0e)
 }
 
+/// Whether a GSP-routed system memory mapping takes `kind`: the uncompressed kinds
+/// `virtmemMapTo_IMPL` maps there, PITCH, depth, stencil and GENERIC_MEMORY (0..=6).
+pub const fn sysmem_map_kind_ok(kind: u8) -> bool {
+    kind <= 0x06
+}
+
 /// Returns the Turing+ uncompressed equivalent for a compressible PTE kind
 /// (`memmgrGetUncompressedKind_TU102`).
 pub const fn turing_uncompressed_kind(kind: u8) -> u8 {
@@ -4534,6 +4540,20 @@ pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
 mod tests {
     use super::*;
     extern crate std;
+
+    #[test]
+    fn sysmem_mapping_takes_the_kind_a_depth_or_stencil_surface_resolves_to() {
+        // PAGE_KIND_VIRTUAL (0x8) over system memory: Z/S kinds, plain or compressible, map plain
+        for virt_kind in (0x01..=0x05u8).chain(0x0a..=0x0e) {
+            let kind = resolve_mapping_pte_kind(true, 0x8, 0, true, 0, virt_kind).unwrap();
+            assert!(matches!(kind, 0x01..=0x05), "virt_kind {virt_kind:#x}");
+            assert!(sysmem_map_kind_ok(kind), "virt_kind {virt_kind:#x}");
+        }
+        assert!(sysmem_map_kind_ok(0) && sysmem_map_kind_ok(0x06));
+        for kind in 0x07..=0x0fu8 {
+            assert!(!sysmem_map_kind_ok(kind), "kind {kind:#x}");
+        }
+    }
 
     #[test]
     fn gb20x_maps_depth_stencil_kinds_to_generic_memory() {
