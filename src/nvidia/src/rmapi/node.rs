@@ -1040,6 +1040,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: len as usize,
             });
         }
+        // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: { .., u32 timestampBufferSize @ 16, NvP64
+        // timestampBuffer @ 24 } of 16 B entries, copied whole up to 580's 1 MiB embedded-copy cap.
+        if cmd == crate::rmapi::ctrl_ext10::CMD_CLS_A0BC_0101 && params.len() == 32 {
+            let count = word(params, 16);
+            let ptr = quad(params, 24);
+            return (count != 0 && count <= 0x1_0000 && ptr != 0).then(|| Nested {
+                input: ptr,
+                output: ptr,
+                len: 16 * count as usize,
+            });
+        }
         None
     }
 

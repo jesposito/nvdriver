@@ -12457,10 +12457,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if object.class == CLASS_NVENC_SW_SESSION =>
             {
                 const NVENC_MAX_BUFFER_ENTRIES: u32 = 60;
-                if params.len() < 20 {
+                if params.len() < 32 {
                     return status::INVALID_PARAM_STRUCT;
                 }
-                if get(params, 16) > NVENC_MAX_BUFFER_ENTRIES {
+                let count = get(params, 16);
+                // `rmapiParamsAcquire`: UPDATE_INFO's timestampBuffer (+0x18) is null exactly when the count is 0.
+                let unpaired = method.id == ctrl_ext10::CMD_CLS_A0BC_0101
+                    && (count == 0) != (quad(params, 24) == 0);
+                if count > NVENC_MAX_BUFFER_ENTRIES || unpaired {
                     return status::INVALID_ARGUMENT;
                 }
                 status::OK
