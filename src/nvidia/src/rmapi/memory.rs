@@ -2410,6 +2410,9 @@ pub enum Backing {
         gpu_cacheable: bool,
         kernel_mapped: bool,
         shared: bool,
+        /// PTE kind the allocation chose (`memdescSetPteKind`); 0 or `0xfe` without a depth or
+        /// stencil kind.
+        pte_kind: u8,
     },
     /// A range of an address space (the 0x90f1 object `space`); no range when the
     /// original made the object without one. `pte_kind` records the virtual surface's
@@ -4257,6 +4260,7 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             gpu_cacheable,
             kernel_mapped,
             shared,
+            ..
         } => {
             if kernel_mapped {
                 os.kernel_unmap(object.gpu, pages);
@@ -4435,14 +4439,10 @@ pub fn resolve_mapping_pte_kind(
             virt_kind
         }
     } else if turing_plus {
-        if is_sysmem {
-            0x06
-        } else {
-            match backing_kind {
-                0 | 0xfe => 0x06,
-                0xca => 0x0f,
-                k => k,
-            }
+        match backing_kind {
+            0 | 0xfe => 0x06,
+            0xca => 0x0f,
+            k => k,
         }
     } else if is_sysmem {
         0x00
@@ -4676,6 +4676,7 @@ mod tests {
                 gpu_cacheable: false,
                 kernel_mapped: false,
                 shared: false,
+                pte_kind: 0,
             }
         ));
     }
