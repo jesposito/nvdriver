@@ -4951,6 +4951,28 @@ fn dma_record_matches_space(rec: &DmaMapRecord, gpu: u32, space_pdb: u64, space_
     }
 }
 
+/// The lowest slot of `entries` holding `(client, handle)`, found through an active `index`.
+/// The index chains newest first; taking the lowest slot keeps the inactive-index scan's answer
+/// when a key is held twice (a native FD import over a forwarded Device mirror's handle).
+fn lowest_indexed_slot<const N: usize, A: RmAlloc>(
+    entries: &Slab<Entry, N, A>,
+    index: &HandleIndex<A>,
+    client: u32,
+    handle: u32,
+) -> Option<usize> {
+    let mut lowest: Option<usize> = None;
+    index.find(client, handle, |slot| {
+        if entries
+            .get(slot)
+            .is_some_and(|e| e.client == client && e.handle == handle)
+        {
+            lowest = Some(lowest.map_or(slot, |l| l.min(slot)));
+        }
+        false
+    });
+    lowest
+}
+
 /// Resolves `(gpu, is_explicit_new, space_pdb, space_id)` for a virtual object or DMA mapping
 /// `(obj_client, obj_handle, obj_gpu, owner)` using split `spaces` and `entries` slabs.
 #[inline(never)]
@@ -4958,6 +4980,7 @@ fn dma_record_matches_space(rec: &DmaMapRecord, gpu: u32, space_pdb: u64, space_
 fn resolve_hw_root_in<const N: usize, A: RmAlloc>(
     spaces: &Slab<SpaceEntry, 0, A>,
     entries: &Slab<Entry, N, A>,
+    entry_index: &HandleIndex<A>,
     obj_client: u32,
     obj_handle: u32,
     obj_gpu: u32,
@@ -4967,18 +4990,27 @@ fn resolve_hw_root_in<const N: usize, A: RmAlloc>(
     if obj_client == 0 {
         return None;
     }
+    // Called once per live VA range by the VA allocators: look up through the hash index, as
+    // `entry_slot` does, and scan only while it is inactive.
+    let entry = |h: u32| -> Option<Entry> {
+        if entry_index.is_active() {
+            return entries.get(lowest_indexed_slot(entries, entry_index, obj_client, h)?);
+        }
+        entries
+            .iter()
+            .flatten()
+            .find(|e| e.client == obj_client && e.handle == h)
+            .copied()
+    };
     let find_ancestor_device = |h: u32| -> Option<Entry> {
         if h == 0 {
             return None;
         }
         let mut cur_h = h;
         for _ in 0..8 {
-            let e = entries
-                .iter()
-                .flatten()
-                .find(|e| e.client == obj_client && e.handle == cur_h)?;
+            let e = entry(cur_h)?;
             if e.kind == Kind::Device {
-                return Some(*e);
+                return Some(e);
             }
             cur_h = e.parent;
         }
@@ -4993,10 +5025,8 @@ fn resolve_hw_root_in<const N: usize, A: RmAlloc>(
         let gpu = if obj_gpu != 0 {
             obj_gpu
         } else {
-            entries
-                .iter()
-                .flatten()
-                .find(|e| e.client == obj_client && e.handle == owner && e.gpu_id != 0)
+            entry(owner)
+                .filter(|e| e.gpu_id != 0)
                 .map(|e| e.gpu_id)
                 .or_else(|| dev.map(|d| d.gpu_id))
                 .unwrap_or(0)
@@ -5447,6 +5477,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             memory: mem_table,
             spaces,
             entries,
+            entry_index,
             dma_maps,
             ..
         } = self;
@@ -5466,7 +5497,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     return c == client && (obj_gpu == 0 || obj_gpu == gpu);
                 }
                 if let Some((o_gpu, o_explicit_new, o_pdb, o_sid)) =
-                    resolve_hw_root_in(spaces, entries, c, h, obj_gpu, s, None)
+                    resolve_hw_root_in(spaces, entries, entry_index, c, h, obj_gpu, s, None)
                 {
                     hw_root_matches(
                         o_gpu,
@@ -6954,6 +6985,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 if let Some((o_gpu, o_explicit_new, o_pdb, o_sid)) = resolve_hw_root_in(
                     &self.spaces,
                     &self.entries,
+                    &self.entry_index,
                     other_c,
                     other_h,
                     gpu,
@@ -8065,6 +8097,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             memory,
             spaces,
             entries,
+            entry_index,
             dma_maps,
             ..
         } = &mut *self.classes;
@@ -8098,6 +8131,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 let Some((o_gpu, o_explicit_new, o_pdb, o_sid)) = resolve_hw_root_in(
                     spaces,
                     entries,
+                    entry_index,
                     obj_client,
                     obj_handle,
                     obj_gpu,
@@ -12397,5 +12431,51 @@ mod waiter_tests {
             .map(|w| w.new_val)
             .collect();
         assert_eq!(left, [12, 21]);
+    }
+}
+
+#[cfg(test)]
+mod lowest_indexed_slot_tests {
+    use super::*;
+
+    #[test]
+    fn a_duplicate_key_resolves_to_the_lowest_slot() {
+        let first = Entry {
+            client: 0xc1d0_0001,
+            handle: 0x1001,
+            parent: 0xc1d0_0001,
+            kind: Kind::Device,
+            gpu_id: 1,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
+        };
+        let mut entries: Slab<Entry> = Slab::new();
+        let mut index: HandleIndex = HandleIndex::new();
+        for e in [first, Entry { gpu_id: 2, ..first }] {
+            index.insert(e.client, e.handle, entries.insert(e).unwrap());
+        }
+        assert!(index.is_active());
+        // The chain yields the newer slot first.
+        assert_eq!(index.find(first.client, first.handle, |_| true), Some(1));
+        assert_eq!(
+            lowest_indexed_slot(&entries, &index, first.client, first.handle),
+            Some(0)
+        );
+        assert_eq!(
+            lowest_indexed_slot(&entries, &index, first.client, 0x1002),
+            None
+        );
     }
 }
