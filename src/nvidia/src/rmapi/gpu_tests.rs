@@ -19031,6 +19031,8 @@ fn nvenc_sw_session_update_info_is_accepted_like_stock() {
             expected.0,
             "{cmd:#x} with {entries} entries at {buffer:#x}"
         );
+        // the adapter copies the timestamps back out only after OK
+        assert_eq!(Node::nested_copy_out(&top), expected == status::OK);
     }
 }
 
