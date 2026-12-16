@@ -15,6 +15,9 @@
 # A wedged GSP-RM makes unbind/rmmod wait forever; the script then reports it and leaves
 # the stuck command behind.
 # Exit 3 specifically reports failed udev settling after replacement and alias restoration.
+# Exit 4 comes from tools/dev_health.sh post: the module loaded but /dev/nvidiactl or /dev/nvidia0
+# does not exist (no 70-nvdriver.rules / nvdriver-devnodes.service). Bind the nodes and rerun the
+# health check; no reload retry is needed.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
@@ -60,8 +63,10 @@ v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat)
 if [ -e /sys/module/nvidia_rs_modeset ]; then
     [ -f "$MODESET_KO" ] || { echo "missing $MODESET_KO (needed to reload loaded nvidia_rs_modeset)"; exit 2; }
     RELOAD_MODESET=1
-    v=$(read_bool_param /sys/module/nvidia_rs_modeset/parameters/virtual_display)
-    [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS virtual_display=$v"
+    for p in virtual_display modeset_sysfs_compat; do
+        v=$(read_bool_param "/sys/module/nvidia_rs_modeset/parameters/$p")
+        [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS $p=$v"
+    done
     if [ -r /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb ]; then
         v=$(cat /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb 2>/dev/null)
         case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS max_alloc_mb=$v" ;; esac
@@ -116,6 +121,29 @@ apply_saved_aliases() (
     sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
 )
 
+stop_persistence() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    load_state=$(systemctl show -p LoadState --value nvidia-persistenced) || return 1
+    case "$load_state" in
+        loaded|masked|not-found) ;;
+        *) return 1 ;;
+    esac
+    # Removing or masking a unit file does not stop an already active daemon.
+    activity=$(systemctl show -p ActiveState --value nvidia-persistenced) || return 1
+    case "$activity" in
+        inactive|failed) return 0 ;;
+        active) [ "$load_state" = loaded ] || return 1 ;;
+        *) return 1 ;;
+    esac
+    # A timed-out stop job may still be running. Never race it with teardown or restart.
+    if ! sudo timeout --kill-after=5s 30s systemctl stop nvidia-persistenced; then
+        echo "nvidia-persistenced was active before reload. A retry cannot recover that state." >&2
+        echo "Wait for the stop job to finish, then restore and verify the service before retrying." >&2
+        return 1
+    fi
+    PERSISTED=1
+}
+
 PERSISTED=0
 SAVED_ALIASES=
 if [ -e /sys/module/nvidia_rs ]; then
@@ -123,8 +151,10 @@ if [ -e /sys/module/nvidia_rs ]; then
         echo "cannot snapshot device aliases; no reload attempted" >&2
         exit 1
     }
-    systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
-    sudo systemctl stop nvidia-persistenced 2>/dev/null
+    stop_persistence || {
+        echo "cannot safely stop nvidia-persistenced; aborting before device teardown" >&2
+        exit 1
+    }
     H=$(holders)
     if [ -n "$H" ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"
