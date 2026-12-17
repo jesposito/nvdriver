@@ -25315,16 +25315,23 @@ fn nvenc_sw_session_update_info_is_accepted_like_stock() {
 /// (`embeddedParamCopyIn`), so the adapter is given the same plan; V2's buffer is inline.
 #[test]
 fn nvenc_sw_session_update_info_plans_its_timestamp_buffer() {
-    let plan = |cmd: u32, size: usize, entries: u32, buffer: u64| {
+    let plan_flags = |cmd: u32, flags: u32, size: usize, entries: u32, buffer: u64| {
         let mut top = [0u8; 0x20];
         top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        top[12..16].copy_from_slice(&flags.to_le_bytes());
         let mut params = std::vec![0u8; size];
         params[16..20].copy_from_slice(&entries.to_le_bytes());
         params[24..32].copy_from_slice(&buffer.to_le_bytes());
         Node::nested_plan(&top, &params).map(|n| (n.input, n.output, n.len))
     };
+    let plan = |cmd: u32, size: usize, entries: u32, buffer: u64| {
+        plan_flags(cmd, 0, size, entries, buffer)
+    };
     let legacy = super::ctrl_ext10::CMD_CLS_A0BC_0101;
     assert_eq!(plan(legacy, 32, 1, 0x2000), Some((0x2000, 0x2000, 16)));
+    // a serialized request is not copied in, so it reaches dispatch
+    let serialized = crate::rmapi::server::CONTROL_FLAG_SERIALIZED;
+    assert_eq!(plan_flags(legacy, serialized, 32, 1, 0x1), None);
     // above the 60 the handler accepts, a bad pointer still faults first, up to 1 MiB
     assert_eq!(
         plan(legacy, 32, 0x1_0000, 0x2000),

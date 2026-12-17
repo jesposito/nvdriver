@@ -1254,8 +1254,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: len as usize,
             });
         }
-        // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: the timestamp entries are copied whole.
-        if cmd == crate::rmapi::ctrl_ext10::CMD_CLS_A0BC_0101 && params.len() == 32 {
+        // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: the timestamp entries are copied whole, except
+        // for serialized requests, which stock's `embeddedParamCopyIn` skips.
+        if cmd == crate::rmapi::ctrl_ext10::CMD_CLS_A0BC_0101
+            && params.len() == 32
+            && word(top, 12) & crate::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
+        {
             let ptr = quad(params, 24);
             return crate::rmapi::ctrl_ext10::nvenc_update_info_entries(params)
                 .filter(|&count| count != 0)
