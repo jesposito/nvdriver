@@ -2216,10 +2216,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 negotiated_version,
             );
         }
-        // `embeddedParamCopyIn` precedes the handle lookup: NVENC UPDATE_INFO's timestampBuffer (+24)
-        // is null exactly when its count (+16) is 0 and holds at most 1 MiB (`rmapiParamsAcquire`).
+        // `embeddedParamCopyIn` precedes the handle lookup and skips serialized requests: NVENC UPDATE_INFO's
+        // timestampBuffer (+24) is null exactly when its count (+16) is 0 and holds at most 1 MiB (`rmapiParamsAcquire`).
         let count = crate::le::u32(params, 16);
         if request.cmd == ctrl_ext10::CMD_CLS_A0BC_0101
+            && request.flags & CONTROL_FLAG_SERIALIZED == 0
             && ((count == 0) != (crate::le::u64(params, 24) == 0) || count > 0x1_0000)
         {
             return status::INVALID_ARGUMENT;
