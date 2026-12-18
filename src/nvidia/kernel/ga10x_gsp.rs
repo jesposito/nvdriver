@@ -23,12 +23,13 @@ use crate::dma::LinuxDma;
 use crate::kernel_vec::AutoKernelVec;
 use crate::pci::{boot_dma_invalidated_for, BootBusMaster, ESTALE};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
+use nv_rs_core::gpu::chip_arch::BootId;
 use nv_rs_core::gpu::fsp;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
 use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
-use nv_rs_core::gpu::{gsp_gmc, msgq_gmc};
+use nv_rs_core::gpu::{gsp_gmc, gsp_xid, msgq_gmc};
 
 unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -66,6 +67,7 @@ unsafe extern "C" {
         text: *const u8,
         len: u32,
     );
+    fn nv_rs_ga10x_xid(line: *const u8, len: u32);
     fn nv_rs_ga10x_cfg_read32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32) -> i32;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -195,8 +197,8 @@ const GMC_RX_STALL_RETRIES: u8 = 8;
 /// 100 us apart, before the transport is stopped. A read that keeps failing then costs well under a millisecond
 /// under the RM lock instead of the poll deadline (stock does not retry it at all).
 const GMC_HEAD_READ_RETRIES: u32 = 3;
-/// `GPU_TIMEOUT_DEFAULT` for the falcon waits.
-const GPU_TIMEOUT_US: u64 = 4_000_000;
+/// `GPU_TIMEOUT_DEFAULT` on bare-metal graphics GPUs.
+pub(crate) const GPU_TIMEOUT_US: u64 = 4_000_000;
 /// `kgspRecvPoll` without a slow RPC: 1.5 times the default timeout (`gpuRpcConditionWait` in `GSP_SUSPEND`).
 const RPC_POLL_TIMEOUT_US: u64 = GPU_TIMEOUT_US + GPU_TIMEOUT_US / 2;
 /// `NV_ERR_TIMEOUT`
@@ -264,6 +266,21 @@ pub(crate) fn note(pci: *mut c_void, what: &'static [u8], a: u64, b: u64, c: u64
 
 pub(crate) fn error(pci: *mut c_void, what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
     unsafe { nv_rs_ga10x_error(pci, what.as_ptr(), a, b, c, d) };
+}
+
+/// A GMCAPI driver profile boots AD10x only: any other family is refused with `EOPNOTSUPP` and logged with
+/// `PMC_BOOT_0`. `boot` checks it before the DMA context and bus mastering, `init` again on its own reading.
+fn gmc_family_check(pci: *mut c_void, gmc: bool, family: GspFirmwareChipFamily, boot0: u32) -> Result<(), i32> {
+    if !gmc || family == GspFirmwareChipFamily::Ad10x {
+        return Ok(());
+    }
+    error(pci, b"gmc: a GMCAPI driver profile is for AD10x only (PMC_BOOT_0)\0", u64::from(boot0), 0, 0, 0);
+    Err(EOPNOTSUPP)
+}
+
+/// Prints one `NVRM: Xid` line ([`gsp_xid::format_line`]); the caller rate-limits per GPU ([`gsp_xid::XidQueue::admit`]).
+pub(crate) fn xid_line(line: &[u8]) {
+    unsafe { nv_rs_ga10x_xid(line.as_ptr(), line.len() as u32) };
 }
 
 pub(crate) fn now_ns() -> u64 {
@@ -762,6 +779,8 @@ pub(crate) struct Ga10xGsp {
     posted_events: [PostedEvent; POSTED_EVENT_RING],
     posted_head: u16,
     posted_count: u16,
+    /// Xids from `EVENT_OS_ERROR_LOG` / `EVENT_RC_TRIGGERED`, printed by `Ga10xGpu::log_gsp_xids`.
+    pub(crate) xid: gsp_xid::XidQueue,
     /// Records read while `posted_events` was full (only an RPC `wait()` reads past a full ring), oldest at
     /// `posted_spill_head`. They come after every ring record, and the overflow is empty whenever the ring has room.
     /// The records already taken are dropped from the front before it grows ([`Self::reserve_spill_slot`]).
@@ -1221,6 +1240,20 @@ impl Ga10xGsp {
         }
         Ok((m0, m1))
     }
+    /// Whether [`Self::run`] starts ucode `which` through `hs_run` (signature patch first), not through the Turing
+    /// falcon path (Turing and GA100, and a V2 FWSEC).
+    fn runs_hs(&self, which: u8) -> bool {
+        !self.tu_falcons() && !(which >= 2 && self.fwsec_is_v2)
+    }
+    /// The steps of [`Self::run`] that can fail before any firmware starts: the signature patch of a ucode that
+    /// `hs_run` loads (a no-op once patched). Callers run it before they set `launch_reached`, so a missing
+    /// signature match is reported as a failure before launch.
+    fn run_prepare(&mut self, which: u8) -> Result<(), i32> {
+        if !self.runs_hs(which) {
+            return Ok(());
+        }
+        self.hs_patch(which)
+    }
     #[inline(never)]
     fn run(
         &mut self,
@@ -1229,15 +1262,12 @@ impl Ga10xGsp {
         mbox0: u32,
         mbox1: Option<u32>,
     ) -> Result<(u32, u32), i32> {
-        if self.tu_falcons() {
-            return if which < 2 {
+        if !self.runs_hs(which) {
+            return if self.tu_falcons() && which < 2 {
                 self.tu_booter(which, mbox0, mbox1.unwrap_or(0))
             } else {
                 self.tu_fwsec(which)
             };
-        }
-        if which >= 2 && self.fwsec_is_v2 {
-            return self.tu_fwsec(which);
         }
         self.hs_patch(which)?;
         self.hs_run(b, which, mbox0, mbox1)
@@ -1655,7 +1685,7 @@ impl Ga10xGsp {
         // before GSP-RM reports the user register access map: the stock heap size without it and without the CPU-RM
         // reserved memory
         self.note(b"provenance v2 limits (attempt, pma bytes, max user va, split vas)\0",
-                  id, info.pma.total(0, 0), pci.max_user_va, u64::from(info.split_vas));
+                  id, info.pma.total(0, 0, 0), pci.max_user_va, u64::from(info.split_vas));
     }
 
     #[inline(never)]
@@ -2510,40 +2540,24 @@ impl Ga10xGsp {
             }
             function::EVENT_OS_ERROR_LOG => {
                 // rpc_os_error_log_v17_00: exceptType, prevXid, runlistId, chid, errString
-                if n >= 16 {
-                    self.last_os_error = fw::rd32(p, 0).unwrap_or(0);
-                    let text = &p[16..];
-                    let len = text
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(text.len())
-                        .min(256);
-                    unsafe {
-                        nv_rs_ga10x_text(
-                            self.pci,
-                            b"GSP-RM error log: Xid, runlist, chid\0".as_ptr(),
-                            self.last_os_error,
-                            fw::rd32(p, 8).unwrap_or(0),
-                            fw::rd32(p, 12).unwrap_or(0),
-                            text.as_ptr(),
-                            len as u32,
-                        )
-                    };
+                if let Some(e) = gsp_xid::OsErrorLog::parse(p) {
+                    self.os_error_log(&e);
                 }
             }
             function::EVENT_RC_TRIGGERED => {
                 // rpc_rc_triggered_v17_02: engine, chid, gfid, exceptLevel, exceptType, scope, ..., mmuFaultAddrLo / Hi
-                if n >= 0x2c {
-                    let r = |o| u64::from(fw::rd32(p, o).unwrap_or(0));
-                    let chid = fw::rd32(p, 4).unwrap_or(0);
+                if let Some(rc) = gsp_xid::RcTriggered::parse(p).filter(|_| n >= 0x2c) {
                     self.error(
                         b"GSP-RM: RC triggered (engine, chid, type, fault address)\0",
-                        r(0),
-                        r(4),
-                        r(16),
-                        r(32) << 32 | r(28),
+                        u64::from(rc.engine),
+                        u64::from(rc.chid),
+                        u64::from(rc.xid),
+                        rc.fault_va,
                     );
-                    if chid != 0 && chid == self.scrub_watch_chid {
+                    if self.xid.push_rc_triggered(&rc) {
+                        self.xids_later();
+                    }
+                    if rc.chid != 0 && rc.chid == self.scrub_watch_chid {
                         self.scrub_rc = true;
                     }
                 }
@@ -2615,6 +2629,85 @@ impl Ga10xGsp {
             ),
         }
         Ok(())
+    }
+
+    /// Queues an `EVENT_OS_ERROR_LOG` for its `NVRM: Xid` line. A log that gets no such line keeps GSP-RM's text in a
+    /// `ga10x:` line, which Xid parsers do not count: the log of an RC whose fallback line already printed (that line
+    /// has none of the text), and a log a full ring drops.
+    fn os_error_log(&mut self, e: &gsp_xid::OsErrorLog<'_>) {
+        self.last_os_error = e.xid;
+        let (what, b): (&[u8], u32) = match self.xid.push_os_error_log(e) {
+            gsp_xid::LogPush::Queued => {
+                self.xids_later();
+                return;
+            }
+            gsp_xid::LogPush::RcPrinted if e.text.is_empty() && e.prev_xid == 0 => return,
+            gsp_xid::LogPush::RcPrinted => (
+                b"GSP-RM error log of a printed Xid: Xid, previous Xid, chid\0",
+                e.prev_xid,
+            ),
+            // a full ring holds one rate-limit burst (`gsp_xid::RING`): the limit would suppress this line
+            gsp_xid::LogPush::Full => (b"GSP-RM error log: Xid, runlist, chid\0", e.runlist),
+        };
+        unsafe {
+            nv_rs_ga10x_text(
+                self.pci,
+                what.as_ptr(),
+                e.xid,
+                b,
+                e.chid,
+                e.text.as_ptr(),
+                e.text.len() as u32,
+            )
+        };
+    }
+
+    /// A queued Xid is printed by the deferred event retry (`nv_rs_gpu_events_retry`) even when an RPC wait read it
+    /// from MSGQ, with or without the GPU's event IRQs (`ga10x_events=0`). Called again once the GPU is published, for
+    /// the Xids its boot queued while the retry skipped it. The reports are already decoded, so the retry prints them
+    /// whether or not the transport still runs (a failed optional control can stop it without failing the boot).
+    pub(crate) fn xids_later(&self) {
+        if self.xid.front().is_some() {
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
+    }
+
+    /// Prints the stock `NVRM: Xid` line of each queued Xid (`krcReportXid_IMPL`), rate-limited per GPU
+    /// ([`gsp_xid::XidQueue::admit`]). `owner_process` gives the process that allocated a report's channel, with the
+    /// name captured then; the line names it only when both its pid and its name were captured.
+    ///
+    /// Without `drain`, an empty error log still waiting for its RC ([`gsp_xid::XidQueue::hold_front`]) ends the
+    /// pass, keeping the lines in order, and a later pass is scheduled for it. `drain` (teardown) prints every report.
+    pub(crate) fn log_xids(
+        &mut self,
+        gpu: u32,
+        drain: bool,
+        owner_process: impl Fn(&gsp_xid::XidReport) -> Option<gsp_xid::ChannelProcess>,
+    ) {
+        while self.xid.front().is_some() {
+            if !drain && self.xid.hold_front(now_ns()) {
+                unsafe { nv_rs_rmapi_engine_events_later() };
+                break;
+            }
+            let (print, missed) = self.xid.admit(now_ns());
+            if missed != 0 {
+                self.error(
+                    b"GSP-RM: Xid lines suppressed by the per-GPU rate limit (count)\0",
+                    u64::from(missed),
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if print {
+                let process = self.xid.front().and_then(&owner_process);
+                let owner = process.as_ref().and_then(gsp_xid::ChannelProcess::owner);
+                if let Some(line) = self.xid.format_front(gpu, owner) {
+                    xid_line(line);
+                }
+            }
+            self.xid.pop();
+        }
     }
 
     /// Queues `ev` behind every queued record. `false` only when the ring is full, no queued record is identical
@@ -3410,6 +3503,7 @@ impl Ga10xGsp {
         } else {
             self.fwsec_build(fw::FWSEC_CMD_FRTS, 3)?;
         }
+        self.run_prepare(3)?;
         if self.turing() {
             self.setup_sysmem_flush()?;
         }
@@ -3487,16 +3581,7 @@ impl Ga10xGsp {
         );
         // Accept all FWSEC-FRTS + SEC2 Booter GSP-RM generations:
         // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x).
-        if self.gmc && self.fw_family != GspFirmwareChipFamily::Ad10x {
-            self.error(
-                b"gmc: a GMCAPI driver profile is for AD10x only (PMC_BOOT_0)\0",
-                u64::from(boot0),
-                0,
-                0,
-                0,
-            );
-            return Err(EOPNOTSUPP);
-        }
+        gmc_family_check(self.pci, self.gmc, self.fw_family, boot0)?;
         if self.fw_family.boot_mode().is_none() {
             self.error(
                 b"PMC_BOOT_0: unsupported GSP booter family\0",
@@ -3648,6 +3733,11 @@ impl Ga10xGsp {
             // attach arguments): 0, as for 615's GPU_PHYS_IO_ADDR
             io: 0,
             bdf,
+            console_mem_size: if self.display_fused_off {
+                0
+            } else {
+                gsp_gmc::reserved_console_size(info.console_fb_size, info.primary_vga != 0)
+            },
             max_user_va: info.max_user_va,
             pci_config_mirror_base: mirror_base,
             pci_config_mirror_size: mirror_size,
@@ -3658,7 +3748,7 @@ impl Ga10xGsp {
             revision: info.revision,
             oor_arch: info.oor_arch,
             behind_bridge: info.behind_bridge != 0,
-            flr_supported: info.flr_supported != 0,
+            flr_supported: Self::effective_flr_supported(&self.boot_id, info.flr_supported),
             bar0_64b: info.bar0_64b != 0,
             upstream_l0s_unsupported: info.upstream_l0s_unsupported != 0,
             upstream_l1_unsupported: info.upstream_l1_unsupported != 0,
@@ -3742,7 +3832,7 @@ impl Ga10xGsp {
         self.sysmem_flush_programmed = true;
         if turing {
             self.wr(0x10_0c10, (addr >> 8) as u32);
-        } else if fsp::boots_through_fsp(self.fw_family) {
+        } else if fsp::boots_through_cot(self.fw_family) {
             fsp::program_sysmem_flush(&mut PciRegIo(self.pci, None), addr).map_err(|_| EIO)?;
         } else {
             self.wr(0x10_0c40, (addr >> 40) as u32);
@@ -3793,9 +3883,17 @@ impl Ga10xGsp {
         let build_res = self.booter_build_from_blob(3, blob, true);
         unsafe { nv_rs_firmware_release(handle) };
         build_res?;
+        if let Err(e) = self.run_prepare(3) {
+            self.frts.buf.free(&mut self.dma);
+            return Err(e);
+        }
         self.launch_reached = true;
         let run_res = self.run(3, SEC2, 0, Some(0));
-        self.frts.buf.free(&mut self.dma);
+        // a failed run (a timeout among them) neither stops nor resets SEC2, which may still read the image: it stays
+        // mapped until `free_all()` at `fini`, after the unload has reset the falcons, as `fwsec_frts` leaves it
+        if run_res.is_ok() {
+            self.frts.buf.free(&mut self.dma);
+        }
         let (m0, m1) = run_res?;
         let scratch15 = self.rd(0x11_80fc);
         self.note(
@@ -3812,56 +3910,59 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `kgspBootstrap_GH100` on GB20x: the FSP authenticates the GSP-FMC and starts it, and the FMC starts GSP-RM.
+    /// `kgspBootstrap_GH100` on `GB20x` (FSP) and `GB20y` (`GB20B`/`GB20C`, SEC2 `COTv2`):
+    /// the COT peer authenticates the GSP-FMC and starts it, and the FMC starts GSP-RM.
     #[inline(never)]
     fn fsp_boot(&mut self, wpr_meta_dma: u64) -> Result<(), i32> {
+        let ch = fsp::cot_channel_for_family(self.fw_family).ok_or(EOPNOTSUPP)?;
         let mut io = PciRegIo(self.pci, None);
-        // kfspWaitForSecureBoot_GB202
-        if !poll_sleep(5_000_000, || fsp::boot_complete(&mut io) == Ok(true)) {
-            self.error(b"FSP: its own boot did not complete\0", 0, 0, 0, 0);
+        // kfspWaitForSecureBoot_GB202 / ksec2WaitForSecureBoot_GB20B
+        if !poll_sleep(5_000_000, || ch.boot_complete(&mut io) == Ok(true)) {
+            self.error(b"COT: secure boot did not complete\0", 0, 0, 0, 0);
             return Err(ETIMEDOUT);
         }
         let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
         let pmu =
             nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false).pmu_reserved_size;
         let mut packet = Bytes::zeroed(fsp::COT_PACKET_BYTES)?;
-        let path = nv_rs_core::gpu::gsp_ucode::FMC_GB202_FIRMWARE;
+        let path = nv_rs_core::gpu::gsp_ucode::fmc_firmware_name(self.fw_family).ok_or(EOPNOTSUPP)?;
         let (data, size, handle) = self.request_fw_path(path)?;
         let file = unsafe { core::slice::from_raw_parts(data, size) };
         let r = self.fsp_message(file, wpr_meta_dma, pmu, packet.get());
         unsafe { nv_rs_firmware_release(handle) };
         r?;
 
-        if !poll_sleep(1_000_000, || fsp::can_send(&mut io) == Ok(true)) {
-            self.fsp_dump(b"FSP: message queue busy\0", 0, 0);
+        if !poll_sleep(1_000_000, || ch.can_send(&mut io) == Ok(true)) {
+            self.fsp_dump(&ch, b"COT: message queue busy\0", 0, 0);
             return Err(ETIMEDOUT);
         }
         self.frts_started = true;
         self.launch_reached = true;
-        fsp::send(&mut io, packet.get()).map_err(|_| EINVAL)?;
+        ch.send(&mut io, packet.get()).map_err(|_| EINVAL)?;
         let mut reply = Ok(None);
         poll_sleep(5_000_000, || {
-            reply = fsp::take_reply(&mut io);
+            reply = ch.take_reply(&mut io);
             reply != Ok(None)
         });
         match reply {
             Ok(Some(r)) if r.error == 0 => {}
             Ok(Some(r)) => {
                 self.fsp_dump(
-                    b"FSP refused the GSP-FMC (error, command, FSP scratch)\0",
+                    &ch,
+                    b"COT refused the GSP-FMC (error, command, peer scratch/mailbox)\0",
                     u64::from(r.error),
                     u64::from(r.command),
                 );
                 return Err(EIO);
             }
             _ => {
-                self.fsp_dump(b"FSP: no valid reply to the GSP-FMC boot message\0", 0, 0);
+                self.fsp_dump(&ch, b"COT: no valid reply to the GSP-FMC boot message\0", 0, 0);
                 return Err(ETIMEDOUT);
             }
         }
-        // kfspWaitForGspTargetMaskReleased_GH100: until then the GSP's registers answer only the FSP
+        // kfspWaitForGspTargetMaskReleased_GH100: until then the GSP's registers answer only the COT peer
         if !poll_sleep(5_000_000, || fsp::gsp_released(&mut io) == Ok(true)) {
-            self.fsp_dump(b"FSP: GSP registers were not released\0", 0, 0);
+            self.fsp_dump(&ch, b"COT: GSP registers were not released\0", 0, 0);
             return Err(ETIMEDOUT);
         }
         // _kgspLockdownReleasedOrFmcError
@@ -3873,7 +3974,8 @@ impl Ga10xGsp {
         });
         if done != Ok(true) {
             self.fsp_dump(
-                b"GSP-FMC failed (mbox0, mbox1, FSP scratch)\0",
+                &ch,
+                b"GSP-FMC failed (mbox0, mbox1, peer scratch/mailbox)\0",
                 u64::from(self.frd(GSP, 0x040)),
                 u64::from(self.frd(GSP, 0x044)),
             );
@@ -3887,7 +3989,7 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// Puts the GSP-FMC and its arguments into system memory and builds the FSP message for them.
+    /// Puts the GSP-FMC and its arguments into system memory and builds the `COTv2` message for them.
     #[inline(never)]
     fn fsp_message(
         &mut self,
@@ -3896,15 +3998,16 @@ impl Ga10xGsp {
         pmu_reserved: u64,
         packet: &mut [u8],
     ) -> Result<(), i32> {
-        let fmc = fsp::parse_fmc(file).map_err(fw_errno)?;
+        let fmc = fsp::parse_fmc_for_family(file, self.fw_family).map_err(fw_errno)?;
         self.fmc.alloc_into(&mut self.dma, fmc.image.len() as u64)?;
         self.fmc.write(&mut self.dma, 0, fmc.image)?;
         self.fmc_args.alloc_into(&mut self.dma, GSP_PAGE)?;
         fsp::write_fmc_args(packet, wpr_meta_dma, self.libos.addr()).map_err(fw_errno)?;
         self.fmc_args
             .write(&mut self.dma, 0, &packet[..fsp::FMC_ARGS_BYTES])?;
-        fsp::write_cot_packet(
+        fsp::write_cot_packet_for_family(
             packet,
+            self.fw_family,
             &fmc,
             self.fmc.addr(),
             self.fmc_args.addr(),
@@ -3913,18 +4016,35 @@ impl Ga10xGsp {
         .map_err(fw_errno)
     }
 
-    /// `kfspDumpDebugState_GH100`.
+    /// `kfspDumpDebugState_GH100` / SEC2 mailbox fallback for `GB20B`.
     #[inline(never)]
-    fn fsp_dump(&self, what: &'static [u8], a: u64, b: u64) {
-        let s = |i: u32| u64::from(self.rd(fsp::SCRATCH_GROUP_2 + i * 4));
-        self.error(what, a, b, s(0), s(1));
-        self.error(
-            b"  FSP scratch 2, 3; GSP HWCFG2\0",
-            s(2),
-            s(3),
-            u64::from(self.frd(GSP, 0x0f4)),
-            0,
-        );
+    fn fsp_dump(&self, ch: &fsp::CotChannel, what: &'static [u8], a: u64, b: u64) {
+        if let Some(base) = ch.scratch_group_2 {
+            let s = |i: u32| u64::from(self.rd(base + i * 4));
+            self.error(what, a, b, s(0), s(1));
+            self.error(
+                b"  FSP scratch 2, 3; GSP HWCFG2\0",
+                s(2),
+                s(3),
+                u64::from(self.frd(GSP, 0x0f4)),
+                0,
+            );
+        } else {
+            self.error(
+                what,
+                a,
+                b,
+                u64::from(self.frd(SEC2, 0x040)),
+                u64::from(self.frd(SEC2, 0x044)),
+            );
+            self.error(
+                b"  SEC2 queue/msgq head; GSP HWCFG2\0",
+                u64::from(self.rd(ch.queue_head)),
+                u64::from(self.rd(ch.msgq_head)),
+                u64::from(self.frd(GSP, 0x0f4)),
+                0,
+            );
+        }
     }
 
     #[inline(never)]
@@ -4115,7 +4235,7 @@ impl Ga10xGsp {
             }
         }
         // each branch sets launch_reached at its first step that can start firmware on a falcon
-        if fsp::boots_through_fsp(self.fw_family) {
+        if fsp::boots_through_cot(self.fw_family) {
             self.fsp_boot(meta_dma)?;
         } else if self.is_fmc_boot() {
             // Hopper (GH100) & Blackwell (GB10x/GB20x): FMC BootROM handshake (`_nv041419rm` / `_nv041222rm`).
@@ -4415,7 +4535,7 @@ impl Ga10xGsp {
         // example, Bus Master enable rejected by suspend revocation, or a Turing/GB20x boot
         // before FWSEC-FRTS / FSP FMC) gave no falcon an address and set up no WPR2.
         if (!self.launch_reached && !self.running && !self.frts_started)
-            || ((self.tu_falcons() || fsp::boots_through_fsp(self.fw_family)) && !self.frts_started)
+            || ((self.tu_falcons() || fsp::boots_through_cot(self.fw_family)) && !self.frts_started)
         {
             return true;
         }
@@ -4483,7 +4603,7 @@ impl Ga10xGsp {
                 },
             }
         }
-        if fsp::boots_through_fsp(self.fw_family) {
+        if fsp::boots_through_cot(self.fw_family) {
             // kgspTeardown_GH100: the FMC ends GSP-RM and halts the core (RISCV_CPUCTL.HALTED); nothing is reset here
             let halted = poll_sleep(2_000_000, || {
                 let v = self.frd(GSP, RV + 0x388);
@@ -4558,6 +4678,12 @@ impl Ga10xGsp {
     }
 
     pub(crate) fn release_os(&mut self) {
+        // the Xids still queued: a failed boot or kernel-side RM setup never published the GPU, so the event retry never
+        // printed them, and the RPC waits of a teardown may have queued more. No process is named: the RM clients are
+        // gone or were never made
+        if self.xid.front().is_some() {
+            self.log_xids(unsafe { nv_rs_pci_gpu_id(self.pci) }, true, |_| None);
+        }
         if !self.vbios.is_null() {
             unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
             self.vbios = ptr::null_mut();
@@ -4599,7 +4725,7 @@ impl Ga10xGsp {
                 }
             }
             if quiesced && !invalidated && disabled.is_ok() && flush_exposed && self.rd(0) != u32::MAX {
-                if fsp::boots_through_fsp(self.fw_family) {
+                if fsp::boots_through_cot(self.fw_family) {
                     let _ = fsp::program_sysmem_flush(&mut PciRegIo(self.pci, self.teardown_writes()), 0);
                 } else {
                     self.wr(0x10_0c10, 0);
@@ -4665,22 +4791,6 @@ pub(crate) fn retry_ga100_hbm_baseline_restore(pci: *mut c_void, baseline: u32) 
 }
 
 // ---- GSP-RM 615.71.09: transport, GSP_INIT, events, GSP_SUSPEND ----
-
-/// The registry of the 580 path (`fw::REGISTRY`) as 615 NVKV registry entries.
-const REGISTRY_GMC: [gsp_gmc::RegEntry<'static>; 3] = [
-    gsp_gmc::RegEntry {
-        name: fw::REGISTRY[0].0,
-        value: gsp_gmc::RegValue::Dword(fw::REGISTRY[0].1),
-    },
-    gsp_gmc::RegEntry {
-        name: fw::REGISTRY[1].0,
-        value: gsp_gmc::RegValue::Dword(fw::REGISTRY[1].1),
-    },
-    gsp_gmc::RegEntry {
-        name: fw::REGISTRY[2].0,
-        value: gsp_gmc::RegValue::Dword(fw::REGISTRY[2].1),
-    },
-];
 
 /// Offsets in the element scratch: the element header, then the NVDM payload (RM RPC header or `GMCAPI_HEADER`),
 /// then the GMCAPI data.
@@ -5315,10 +5425,19 @@ impl Ga10xGsp {
         }
     }
 
+    /// Effective `bFlrSupported` flag reported to GSP-RM.
+    ///
+    /// Suppresses PCIe FLR on Blackwell 2 integrated SoC dies (`GB20B` / `GB20C`)
+    /// where FLR resets the host SoC (`BootId::allows_pcie_flr`).
+    const fn effective_flr_supported(boot_id: &BootId, pci_flr: u8) -> bool {
+        pci_flr != 0 && boot_id.allows_pcie_flr()
+    }
+
     /// Builds the `gsp_gmc::SystemInfo` payload matching Stock `_kgspEncodeSystemInfo`
     /// (`ogkm-620.73.04/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c:6085-6207`).
     fn build_system_info_gmc(
         info: &PciInfo,
+        boot_id: &BootId,
         fw_family: GspFirmwareChipFamily,
         primary: bool,
     ) -> gsp_gmc::SystemInfo<'static> {
@@ -5344,7 +5463,7 @@ impl Ga10xGsp {
             bif: Some(gsp_gmc::Bif {
                 pci_config_mirror_base: mirror_base,
                 pci_config_mirror_size: mirror_size,
-                flr_supported: info.flr_supported != 0,
+                flr_supported: Self::effective_flr_supported(boot_id, info.flr_supported),
                 bar0_64b_supported: info.bar0_64b != 0,
                 chipset_l1ss_enable: info.chipset_l1ss_enable,
                 pf0_device_control2: info.pf0_device_control2,
@@ -5380,7 +5499,7 @@ impl Ga10xGsp {
             reserve_zero_fb_addr_as_region: gsp_gmc::reserve_zero_fb_addr_as_region(fw_family),
             driver_version: gsp_gmc::driver_version(),
             driver_changelist: gsp_gmc::driver_changelist(),
-            registry: &REGISTRY_GMC,
+            registry: &gsp_gmc::BOOT_REGISTRY,
             ..gsp_gmc::SystemInfo::default()
         }
     }
@@ -5405,7 +5524,7 @@ impl Ga10xGsp {
             };
             b.get()[0x380] != 0
         };
-        let s = Self::build_system_info_gmc(&info, self.fw_family, primary);
+        let s = Self::build_system_info_gmc(&info, &self.boot_id, self.fw_family, primary);
         // the 580 path's optional SET_REGISTRY entries are GSP-RM keys no open tree defines: whether a GMCAPI
         // release still reads them is not verified, so they are not sent; say so when one was asked for
         let (ecc_off, dyn_bar1, unpriv) = unsafe {
@@ -6210,6 +6329,130 @@ fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
 
 #[cfg(test)]
 #[test]
+fn fini_prints_the_xids_a_failed_boot_queued() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.suspend_gen = 1;
+    // rpc_os_error_log_v17_00 of Xid 79 without a channel, as an init RPC wait reads it while the slot is BOOTING
+    let mut p = [0u8; 0x20];
+    fw::wr32(&mut p, 0x00, 79).unwrap();
+    fw::wr32(&mut p, 0x0c, u32::MAX).unwrap();
+    p[0x10..0x15].copy_from_slice(b"boot\0");
+    let log = gsp_xid::OsErrorLog::parse(&p).unwrap();
+    assert_eq!(gsp.xid.push_os_error_log(&log), gsp_xid::LogPush::Queued);
+    assert!(gsp.fini().dma_closed);
+    assert!(gsp.xid.front().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn teardown_prints_an_empty_error_log_still_waiting_for_its_rc() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.suspend_gen = 1;
+    let last_xid_line = || {
+        let mut line = [0u8; gsp_xid::LINE_BYTES];
+        let n = unsafe { nv_rs_test_last_xid_line(line.as_mut_ptr(), line.len() as u32) };
+        std::vec::Vec::from(&line[..n as usize])
+    };
+    // rpc_os_error_log_v17_00 of Xid 31 on ChID 8 with an empty errString
+    let mut p = [0u8; 0x20];
+    fw::wr32(&mut p, 0x00, 31).unwrap();
+    fw::wr32(&mut p, 0x08, 1).unwrap();
+    fw::wr32(&mut p, 0x0c, 8).unwrap();
+    let empty = gsp_xid::OsErrorLog::parse(&p).unwrap();
+    let _ = last_xid_line();
+    // a print pass leaves it queued for its RC, a draining pass prints it as it is
+    assert_eq!(gsp.xid.push_os_error_log(&empty), gsp_xid::LogPush::Queued);
+    gsp.log_xids(0x0000_0100, false, |_| None);
+    assert!(gsp.xid.front().is_some());
+    assert_eq!(last_xid_line(), b"");
+    gsp.log_xids(0x0000_0100, true, |_| None);
+    assert!(gsp.xid.front().is_none());
+    assert_eq!(last_xid_line(), b"NVRM: Xid (PCI:0000:01:00): 31, ");
+    // its RC, after the line printed, adds none
+    let mut rc = [0u8; 0x30];
+    fw::wr32(&mut rc, 0x04, 8).unwrap();
+    fw::wr32(&mut rc, 0x10, 31).unwrap();
+    assert!(!gsp.xid.push_rc_triggered(&gsp_xid::RcTriggered::parse(&rc).unwrap()));
+    // the teardown prints one that a pass held
+    assert_eq!(gsp.xid.push_os_error_log(&empty), gsp_xid::LogPush::Queued);
+    gsp.log_xids(0x0000_0100, false, |_| None);
+    assert_eq!(last_xid_line(), b"");
+    assert!(gsp.fini().dma_closed);
+    assert!(gsp.xid.front().is_none());
+    assert_eq!(last_xid_line(), b"NVRM: Xid (PCI:ffff:ff:ff): 31, ");
+}
+
+#[cfg(test)]
+unsafe extern "C" {
+    /// The last line `nv_rs_ga10x_text` printed since the previous call (tests/kernel-unit/ffi.c), 0 bytes for none.
+    fn nv_rs_test_last_text_line(out: *mut u8, len: u32) -> u32;
+    /// The last line `nv_rs_ga10x_xid` printed since the previous call (tests/kernel-unit/ffi.c), 0 bytes for none.
+    fn nv_rs_test_last_xid_line(out: *mut u8, len: u32) -> u32;
+}
+
+#[cfg(test)]
+#[test]
+fn late_error_log_of_a_printed_rc_keeps_its_text_off_the_xid_lines() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    let last_text = || {
+        let mut line = [0u8; 512];
+        let n = unsafe { nv_rs_test_last_text_line(line.as_mut_ptr(), line.len() as u32) };
+        std::vec::Vec::from(&line[..n as usize])
+    };
+    let last_xid_line = || {
+        let mut line = [0u8; gsp_xid::LINE_BYTES];
+        let n = unsafe { nv_rs_test_last_xid_line(line.as_mut_ptr(), line.len() as u32) };
+        std::vec::Vec::from(&line[..n as usize])
+    };
+    let fallback = b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000000";
+    let mut rc = [0u8; 0x30];
+    fw::wr32(&mut rc, 0x04, 8).unwrap();
+    fw::wr32(&mut rc, 0x10, 31).unwrap();
+    let rc = gsp_xid::RcTriggered::parse(&rc).unwrap();
+    // rpc_os_error_log_v17_00 of the same (Xid, ChID), runlist 1
+    let mut p = [0u8; 0x20];
+    fw::wr32(&mut p, 0x00, 31).unwrap();
+    fw::wr32(&mut p, 0x08, 1).unwrap();
+    fw::wr32(&mut p, 0x0c, 8).unwrap();
+    let empty = p;
+    p[0x10..0x15].copy_from_slice(b"late\0");
+    let log = gsp_xid::OsErrorLog::parse(&p).unwrap();
+    let empty = gsp_xid::OsErrorLog::parse(&empty).unwrap();
+    let _ = last_text();
+    let _ = last_xid_line();
+
+    // the RC printed its fallback line before its log came: the log adds no Xid line and its text is kept
+    assert!(gsp.xid.push_rc_triggered(&rc));
+    gsp.log_xids(0x0000_0100, false, |_| None);
+    assert_eq!(last_xid_line(), fallback);
+    gsp.os_error_log(&log);
+    assert!(gsp.xid.front().is_none());
+    assert_eq!(last_xid_line(), b"");
+    assert_eq!(
+        last_text(),
+        b"ga10x: GSP-RM error log of a printed Xid: Xid, previous Xid, chid 31 0 8: late"
+    );
+    // an empty late log has nothing to keep
+    assert!(gsp.xid.push_rc_triggered(&rc));
+    gsp.log_xids(0x0000_0100, false, |_| None);
+    assert_eq!(last_xid_line(), fallback);
+    gsp.os_error_log(&empty);
+    assert!(gsp.xid.front().is_none());
+    assert_eq!(last_xid_line(), b"");
+    assert_eq!(last_text(), b"");
+    // a log whose RC is still queued gives that report its Xid line, not a text line
+    assert!(gsp.xid.push_rc_triggered(&rc));
+    gsp.os_error_log(&log);
+    assert!(gsp.xid.front().is_some());
+    assert_eq!(last_xid_line(), b"");
+    assert_eq!(last_text(), b"");
+}
+
+#[cfg(test)]
+#[test]
 fn stale_prelaunch_cleanup_retains_programmed_flush_dma() {
     let mut state = alloc_state().unwrap();
     let gsp = state.get();
@@ -6264,8 +6507,19 @@ pub(crate) fn boot(
             0,
         );
     }
-    let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
+    // refused before the DMA context and bus mastering, so the refusal leaves the device as it was
+    let (boot0, boot42) = (g.regs.rd(0), g.regs.rd(0xa00));
+    let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot0, boot42);
     let family = GspFirmwareChipFamily::from_boot_id(&boot_id);
+    if let Err(error) = gmc_family_check(pci, g.gmc, family, boot0) {
+        return Err(BootFailure {
+            error,
+            dma_leaked: false,
+            pending_hbm: 0,
+            launch_reached: false,
+            retained: None,
+        });
+    }
     if fw::uses_tu_falcons(family) && (g.rd(0x1f_a828) >> 4) != 0 {
         error(
             pci,
@@ -6380,7 +6634,8 @@ fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
         pcie_atomics_op_mask: 0x7,
         ..PciInfo::default()
     };
-    let s = Ga10xGsp::build_system_info_gmc(&info, GspFirmwareChipFamily::Ad10x, true);
+    let ad107 = BootId::decode(0x1970_00a1, 0x1970_00a1);
+    let s = Ga10xGsp::build_system_info_gmc(&info, &ad107, GspFirmwareChipFamily::Ad10x, true);
     assert!(s.gpu_behind_bridge);
     assert!(s.upstream_l0s_unsupported);
     assert!(s.upstream_l1_unsupported);
@@ -6411,8 +6666,17 @@ fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
     // Clamping of out-of-range hypervisor_type to OS_HYPERVISOR_UNKNOWN.
     let mut bare = info;
     bare.hypervisor_type = 99;
-    let s_bare = Ga10xGsp::build_system_info_gmc(&bare, GspFirmwareChipFamily::Ad10x, false);
+    let s_bare = Ga10xGsp::build_system_info_gmc(&bare, &ad107, GspFirmwareChipFamily::Ad10x, false);
     assert_eq!(s_bare.hypervisor_type, OS_HYPERVISOR_UNKNOWN);
+
+    // GB20B (DGX Spark GB10) suppresses FLR even when PCIe DevCap advertises FLR.
+    let gb20b = BootId::decode(0x1bb0_00a1, 0x1bba_1000);
+    assert!(!Ga10xGsp::effective_flr_supported(&gb20b, 1));
+    let s_gb20b = Ga10xGsp::build_system_info_gmc(&info, &gb20b, GspFirmwareChipFamily::Gb20y, false);
+    assert!(!s_gb20b.bif.expect("bif populated").flr_supported);
+    let gb202 = BootId::decode(0x1b20_00a1, 0x1b20_00a1);
+    assert!(Ga10xGsp::effective_flr_supported(&gb202, 1));
+    assert!(!Ga10xGsp::effective_flr_supported(&gb202, 0));
 
     // Encodes cleanly through gsp_gmc::encode_system_info into a standard NVKV buffer.
     let mut buf = [0u8; 4096];
