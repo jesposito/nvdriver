@@ -2216,8 +2216,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             );
         }
         // `embeddedParamCopyIn` checks NVENC UPDATE_INFO's timestamp buffer before the handle lookup and
-        // skips serialized requests.
+        // skips kernel callers and serialized requests.
         if request.cmd == ctrl_ext10::CMD_CLS_A0BC_0101
+            && !caller.is_kernel()
             && request.flags & CONTROL_FLAG_SERIALIZED == 0
             && ctrl_ext10::nvenc_update_info_entries(params).is_none()
         {
