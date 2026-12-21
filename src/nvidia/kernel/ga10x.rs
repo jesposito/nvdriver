@@ -5835,7 +5835,7 @@ impl Ga10xGpu {
 
 // ---- the slot table ----
 
-/// The published GA10x GPU with the lowest id: PCI probes in bus order, so this is `gpumgrGetGpu(0)`.
+/// The published GA10x GPU with the lowest PCI address: stock's `gpumgrGetGpu(0)` when one GPU is attached.
 pub(crate) fn first_gpu_id() -> Option<u32> {
     SLOTS
         .iter()
