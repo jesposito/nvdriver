@@ -1326,6 +1326,9 @@ fn drop_mirror_slot(
     if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
         gpu_nice.remove_object(client, e.object);
     }
+    if e.class == 0x2080 {
+        clear_nonstall_actions(|a| a.client == client && a.gpu == e.gpu && a.source == e.object);
+    }
     let mut unconfirmed_zbc_fallback = false;
     if e.class == 0x9096 && e.zbc_mutated {
         if release_fw {
@@ -1540,6 +1543,7 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
             clear_mirror_slot(i);
         }
     }
+    clear_nonstall_actions(|a| a.gpu == gpu);
     match gpu_nice {
         Some(tbl) => tbl.clear_gpu_scheduling(gpu),
         None => unsafe { crate::rmapi_node::on_gsp_gpu_teardown(gpu) },
@@ -7813,10 +7817,15 @@ pub(crate) fn post_nvpcf_events(node: &Node) {
 /// on. The handle alone is not an identity: after it is reused by a session on another GPU, clearing
 /// by number would wipe that session's records while leaving its firmware state untouched.
 fn clear_nonstall_actions_client(client: u32, authorized: &[u32]) {
+    clear_nonstall_actions(|e| e.client == client && authorized.contains(&e.gpu));
+}
+
+/// Drops the action records `gone` selects, as their subdevice's `notifyActions` go with it.
+fn clear_nonstall_actions(gone: impl Fn(&NonstallAction) -> bool) {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
     let mut changed = false;
     for e in table.iter_mut() {
-        if e.used && e.client == client && authorized.contains(&e.gpu) {
+        if e.used && gone(e) {
             *e = EMPTY_NONSTALL_ACTION;
             changed = true;
         }
@@ -18424,9 +18433,20 @@ mod tests {
                 post_nvpcf_events(&node);
                 post_nvpcf_events(&node);
                 assert_eq!(take_posted_event_data().len(), 2);
+                // Freeing the subdevice drops its action: a same-handle subdevice starts disarmed.
+                let m = Mirror { used: true, gpu, client, parent: client, object: sub, class: 0x2080, ..EMPTY };
+                assert!(add(m));
+                let slot = find_slot(client, sub).unwrap();
+                drop_mirror_slot(&mut nv_rs_core::gpu_nice::GpuNiceTable::new(), None, false, slot, client, m);
+                post_nvpcf_events(&node);
+                assert!(take_posted_event_data().is_empty());
+                // A GPU teardown drops its actions too.
+                arm(client, sub, 2);
+                forget_gpu(gpu, Some(&mut nv_rs_core::gpu_nice::GpuNiceTable::new()));
+                post_nvpcf_events(&node);
+                assert!(take_posted_event_data().is_empty());
             });
         });
-        clear_nonstall_actions_client(client, &[gpu]);
     }
 
     #[test]
