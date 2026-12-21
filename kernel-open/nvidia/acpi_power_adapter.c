@@ -116,8 +116,6 @@ static atomic_t nvpcf_event_count = ATOMIC_INIT(0);
 
 static void nv_rs_acpi_psr_work_fn(struct work_struct *work);
 static DECLARE_WORK(psr_work, nv_rs_acpi_psr_work_fn);
-static void nv_rs_acpi_nvpcf_work_fn(struct work_struct *work);
-static DECLARE_WORK(nvpcf_work, nv_rs_acpi_nvpcf_work_fn);
 static void nv_rs_acpi_psr_retry_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(psr_retry_work, nv_rs_acpi_psr_retry_fn);
 
@@ -561,17 +559,11 @@ static void nv_rs_acpi_nvpcf_notify(acpi_handle handle, u32 event_type, void *da
     if (event_type == NV_RS_ACPI_NVPCF_EVENT_CHANGE) {
         atomic_inc(&nvpcf_event_count);
         pr_info_ratelimited("nvidia_rs: ACPI NVPCF power-mode change event (0x%x)\n", event_type);
-        queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nvpcf_work);
+        /* rm_acpi_nvpcf_notify: one NVPCF_EVENTS post per notify, under the RM API lock. */
+        nv_rs_rmapi_node_lock();
+        nv_rs_ga10x_nvpcf_event();
+        nv_rs_rmapi_node_unlock();
     }
-}
-
-/* rm_acpi_nvpcf_notify: post NV2080_NOTIFIERS_NVPCF_EVENTS under the RM API lock. */
-static void nv_rs_acpi_nvpcf_work_fn(struct work_struct *work)
-{
-    (void)work;
-    nv_rs_rmapi_node_lock();
-    nv_rs_ga10x_nvpcf_event();
-    nv_rs_rmapi_node_unlock();
 }
 
 static acpi_status nv_rs_acpi_find_psr_cb(acpi_handle handle,
@@ -662,7 +654,6 @@ void nv_rs_acpi_power_exit(void)
     }
     cancel_work_sync(&psr_work);
     cancel_delayed_work_sync(&psr_retry_work);
-    cancel_work_sync(&nvpcf_work);
     WRITE_ONCE(psr_device_handle, NULL);
 }
 
@@ -760,7 +751,6 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev)
 
     cancel_delayed_work_sync(&slot->dnot_work);
     flush_work(&psr_work);
-    flush_work(&nvpcf_work);
     /* Join a running sample without expiring the timer for GPUs still bound. */
     flush_work(&psr_retry_work.work);
 
