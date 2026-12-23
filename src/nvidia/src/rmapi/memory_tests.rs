@@ -22,6 +22,7 @@ use super::memory::{
     os_desc_prepin, Backing, MappingContext, OsDescPin, OsMemory, OsToken, VideoRegion,
 };
 use super::node::{Call, ControlNode, Step};
+use super::providers::class_db::DisplayFuse;
 use super::server::Caller;
 use super::status;
 use super::system::Gpu;
@@ -605,6 +606,9 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100()).unwrap();
     node.gpu_open(0).unwrap();
+    // Display (NISO) memory needs a GPU whose display engine is not fused off.
+    let gpu = v100().card.gpu_id;
+    node.gpus.facts_mut(gpu).unwrap().display_fuse = Some(DisplayFuse { jtag: 8, fuse: 0 });
     let mut os = Recorder::default();
     let who = Caller {
         owner: 0x4d4f_4445_5345_5400,
@@ -669,6 +673,20 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
     assert_eq!((rc, word(&top, 0x28)), (0, status::OK.0));
     let memory = word(&top, 8);
     assert_ne!(memory, 0);
+
+    // `nvKmsKapiAllocateSystemMemory` for an offscreen surface: OS32 flags NO_SCANOUT, attr WRITE_COMBINE |
+    // NONCONTIGUOUS | PCI | BLOCK_LINEAR. The attributes stand as sent: the pages are not contiguous.
+    let mut surface = mem_params.to_vec();
+    surface[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
+    surface[0x18..0x1c].copy_from_slice(&0x4a02_0000u32.to_le_bytes());
+    surface[0x1c..0x20].copy_from_slice(&8u32.to_le_bytes());
+    surface[0x40..0x48].copy_from_slice(&0xf0_0000u64.to_le_bytes());
+    let (rc, top) = run_kernel(&mut node, &mut os, &alloc_call, &mem, &mut surface);
+    assert_eq!((rc, word(&top, 0x28)), (0, status::OK.0));
+    assert_eq!(
+        os.events.last().unwrap(),
+        "os alloc-pages f00 1000 0 2 1 0 ffffffff = 1"
+    );
 
     // RM_MAP_MEMORY (NVOS33, 0x38) through the kernel entry point: offset 0,
     // length 0x1000, no descriptor (there is no file to attach a context to).
@@ -735,46 +753,6 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
         !os.events.iter().any(|e| e.starts_with("os user-unmap")),
         "kernel System mappings are not user-unmapped: {:?}",
         os.events
-    );
-}
-
-/// `_nv015907rm` makes the class-0x3e constructor derive the attribute words from the
-/// request flags (`_nv000741rm`); the kernel display client leaves them as 0xaa000000 /
-/// 0x10008, which the constructor overwrites.
-#[test]
-fn derive_attrs_matches_the_memory_class_constructor() {
-    let mut block = [0u8; 128];
-    block[0x18..0x1c].copy_from_slice(&0xaa00_0000u32.to_le_bytes());
-    block[0x1c..0x20].copy_from_slice(&0x1_0008u32.to_le_bytes());
-    assert_eq!(super::memory::derive_attrs(&mut block, 0x3e, 0), Ok(()));
-    // flags 0: LOCATION system, contiguous (LOCATION_HINT 0), cached coherency,
-    // attr2 = GPU_CACHEABLE bit 3.
-    assert_eq!(word(&block, 24), 0x1200_0000);
-    assert_eq!(word(&block, 28), 8);
-    assert_eq!(word(&block, 8), 0);
-
-    // CACHE_TYPE 1 (bit 12), LOCATION_HINT non-zero (bit 4), bit 27: attr keeps LOCATION
-    // system and turns non-contiguous/uncached; attr2 keeps bit 3 and adds 31.
-    assert_eq!(
-        super::memory::derive_attrs(&mut block, 0x3e, (1 << 12) | (1 << 4) | 0x800_0000),
-        Ok(())
-    );
-    assert_eq!(word(&block, 24), (1 << 25) | (1 << 27) | (1 << 29));
-    assert_eq!(word(&block, 28), 8 | 0x8000_0000);
-
-    // A video class is framebuffer memory (LOCATION 0); MAXIMIZE (0x80000) rewrites the
-    // request flags to 0x2000000, as the constructor does.
-    assert_eq!(
-        super::memory::derive_attrs(&mut block, 0x40, 0x8_0000),
-        Ok(())
-    );
-    assert_eq!(word(&block, 24) & (3 << 25), 0);
-    assert_eq!(word(&block, 8), 0x200_0000);
-
-    // CACHE_TYPE 6 does not exist.
-    assert_eq!(
-        super::memory::derive_attrs(&mut block, 0x3e, 6 << 12),
-        Err(status::INVALID_FLAGS)
     );
 }
 

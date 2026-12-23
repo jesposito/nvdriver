@@ -1690,65 +1690,6 @@ pub struct System {
     pub smmu_refused: bool,
 }
 
-/// The attribute words a memory-class constructor derives from the request flags
-/// (`_nv015907rm` calls `_nv000741rm` with the `NV_MEMORY_ALLOCATION_PARAMS` of the
-/// request): LOCATION from the class (`NV01_MEMORY_SYSTEM` is system, everything else is
-/// framebuffer), physicality from LOCATION_HINT (flags 4:7; 0 means contiguous; REA
-/// of `_nv000741rm` in the stock 580.196.07 object reads `shr 4; and 0xf`), and
-/// coherency from CACHE_TYPE (flags 12:15). `attr` (+0x18) and `attr2` (+0x1c) are
-/// replaced, and the request flags (+0x08) are rewritten as the constructor does.
-///
-/// User clients reach this through `NV_ESC_RM_ALLOC_MEMORY`, whose handler already builds
-/// the attribute words; a memory class allocated through `NV_ESC_RM_ALLOC` carries the
-/// block untouched, so the constructor rule has to run before the class sees it.
-pub fn derive_attrs(block: &mut [u8], class: u32, flags: u32) -> Result<(), NvStatus> {
-    let location = if class == CLASS_SYSTEM { 1u32 << 25 } else { 0 };
-    let physicality = if (flags >> 4) & 0xf == 0 {
-        2u32 << 27
-    } else {
-        1u32 << 27
-    };
-    let coherency = match (flags >> 12) & 0xf {
-        0 => 0u32,
-        1 => 1u32 << 29,
-        2 => 2u32 << 29,
-        3 => 3u32 << 29,
-        4 => 4u32 << 29,
-        5 => 5u32 << 29,
-        _ => return Err(status::INVALID_FLAGS),
-    };
-    put(block, 24, location | physicality | coherency);
-    let mut attr2 = if (flags & 0x4_0000) == 0 { 8u32 } else { 4u32 };
-    if (flags & 0x10_0000) != 0 {
-        attr2 |= 0x1_0000;
-    }
-    if (flags & 0x20_0000) != 0 {
-        attr2 |= 0x40_0000;
-    }
-    if (flags & 0x40_0000) != 0 {
-        attr2 |= 0x80_0000;
-    }
-    if (flags & 0x800_0000) != 0 {
-        attr2 |= 0x8000_0000;
-    }
-    match (flags >> 25) & 3 {
-        1 => attr2 |= 0x200_0000,
-        2 => attr2 |= 0x400_0000,
-        _ => {}
-    }
-    put(block, 28, attr2);
-    put(
-        block,
-        8,
-        if (flags & 0x8_0000) != 0 {
-            0x200_0000
-        } else {
-            0
-        },
-    );
-    Ok(())
-}
-
 /// `sysmemConstruct` up to the page allocation. On success the block holds the reply.
 pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
     system_for_arch(block, false)
