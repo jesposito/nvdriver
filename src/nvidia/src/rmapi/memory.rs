@@ -2534,6 +2534,11 @@ pub trait OsMemory {
     fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
+    /// Number of 4 KiB pages of a system-memory allocation, at most `max`; stores their `struct page *` at the
+    /// kernel address `out` unless it is 0.
+    fn page_structs(&mut self, _pages: OsToken, _out: u64, _max: u32) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
     /// Signals an OS/RM notification handle associated with a deferred semaphore waiter.
     fn signal_event(&mut self, _notif_handle: u64) {}
     /// Posts a dataless OS event to the `nv_rs_rmapi_file*` token from `OsEvent::file`.

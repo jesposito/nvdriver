@@ -144,6 +144,11 @@ impl OsMemory for Recorder {
             .push(format!("os kernel-map {pages:x} 0 0 {size:x}"));
         Ok(())
     }
+    fn page_structs(&mut self, pages: OsToken, out: u64, max: u32) -> Result<u32, NvStatus> {
+        self.events
+            .push(format!("os page-structs {pages:x} {out:x} {max:x}"));
+        Ok(max.min((self.bytes[&pages] >> 12) as u32))
+    }
     fn kernel_map_va(
         &mut self,
         _: u32,
@@ -687,6 +692,48 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
         os.events.last().unwrap(),
         "os alloc-pages f00 1000 0 2 1 0 ffffffff = 1"
     );
+
+    // `GetMemoryPages` (nvkms-kapi.c) of that surface: the page count, then the page list.
+    let surface = word(&top, 8);
+    let mut control = |caller, cmd: u32, params: &mut Vec<u8>| {
+        let mut top = [0u8; 0x20];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&surface.to_le_bytes());
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        top[16..24].copy_from_slice(&1u64.to_le_bytes());
+        top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = run_kernel(&mut node, &mut os, &call, &top, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+    let mut count = [0u8; 4].to_vec();
+    assert_eq!(control(who, 0x3e_0102, &mut count), status::OK.0);
+    assert_eq!(word(&count, 0), 0xf00);
+    let mut list = [0u8; 16].to_vec();
+    list[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
+    assert_eq!(
+        control(who, 0x3e_0103, &mut list),
+        status::INVALID_ARGUMENT.0
+    );
+    list[0..8].copy_from_slice(&0xffff_8880_0000_0000u64.to_le_bytes());
+    assert_eq!(control(who, 0x3e_0103, &mut list), status::OK.0);
+    assert_eq!(word(&list, 8), 0xf00);
+    assert_eq!(
+        os.events.last().unwrap(),
+        "os page-structs 1 ffff888000000000 1000"
+    );
+    // Both store through or describe kernel memory: not even an administrator's process may call them.
+    for cmd in [0x3e_0102, 0x3e_0103] {
+        let method = crate::rmapi::server::control_info(cmd).unwrap();
+        assert!(method
+            .caller_check(crate::rmapi::control_access::PrivLevel::of_user(true))
+            .is_err());
+    }
 
     // RM_MAP_MEMORY (NVOS33, 0x38) through the kernel entry point: offset 0,
     // length 0x1000, no descriptor (there is no file to attach a context to).
