@@ -217,7 +217,8 @@ struct nv_rs_kms_head_state {
     u32 dpy_id, flip_seq;
     atomic64_t hw_vblank_seq;
 };
-struct nv_rs_kms_head_commit { u32 head, dpy_id; u8 enable; int mode; };
+#define NV_RS_KMS_CONN_HDMI 2U
+struct nv_rs_kms_head_commit { u32 head, dpy_id, connector_type; u8 enable; int mode; };
 struct nv_rs_kms_device {
     u32 win_put[NV_RS_KMS_MAX_HEADS];
     struct list_head vblank_sem_list;
@@ -225,8 +226,11 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     u32 num_heads, h_client;
     bool has_physical_connectors;
-    struct mutex commit_lock;
+    struct { bool is_gsp_rm; } caps;
+    struct { u32 revoked; } hdmi;
+    struct mutex commit_lock, conn_probe_lock;
 };
+static bool kms_hdmi_hpd_pending(struct nv_rs_kms_device *dev, u32 dpy_id) { (void)dev; (void)dpy_id; return false; }
 struct nv_rs_kms_device_slot {
     bool in_use;
     u32 handle;
