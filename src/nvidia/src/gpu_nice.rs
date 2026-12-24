@@ -3470,6 +3470,7 @@ impl GpuNiceTable {
                             while c < MAX_TRACKED_CHANNELS {
                                 let ch = &self.channels[c];
                                 if ch.active
+                                    && ch.gpu == self.tsgs[t].gpu_id
                                     && ch.client == self.tsgs[t].client
                                     && ch.tsg_handle == self.tsgs[t].handle
                                     && (self.tsgs[t].engine_kind == EngineKind::Graphics
@@ -6174,6 +6175,15 @@ mod tests {
         assert_eq!(
             tbl.pid_summary(0).unwrap().applied_preempt.compute,
             ComputePreemptMode::Cilp
+        );
+        // A group on another GPU that reuses both numbers does not inherit the mode of the channels left behind.
+        tbl.register_tsg(
+            77, 770, 1000, b"python3", false, 0, 0, CLIENT, 0x12, 0x20, 1,
+        )
+        .unwrap();
+        assert_eq!(
+            tbl.pid_summary(0).unwrap().applied_preempt,
+            PreemptionHint::WFI
         );
     }
 
