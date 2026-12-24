@@ -1890,6 +1890,7 @@ impl GpuNiceTable {
     /// failure, or refreshes its dirty state on full success.
     pub fn record_channel_preempt_result(
         &mut self,
+        gpu: u32,
         client: u32,
         handle: u32,
         gfx_result: Option<ChannelModeWriteResult<GfxPreemptMode>>,
@@ -1900,6 +1901,7 @@ impl GpuNiceTable {
         let mut i = 0usize;
         while i < MAX_TRACKED_CHANNELS {
             if self.channels[i].active
+                && self.channels[i].gpu == gpu
                 && self.channels[i].client == client
                 && (self.channels[i].channel_handle == handle
                     || self.channels[i].tsg_handle == handle)
@@ -1961,6 +1963,7 @@ impl GpuNiceTable {
     /// channel, or a group (as CUDA sends it) and then all its channels.
     pub fn observe_channel_preempt_ioctl(
         &mut self,
+        gpu: u32,
         client: u32,
         handle: u32,
         gfx: Option<GfxPreemptMode>,
@@ -1969,6 +1972,7 @@ impl GpuNiceTable {
         let mut i = 0usize;
         while i < MAX_TRACKED_CHANNELS {
             if self.channels[i].active
+                && self.channels[i].gpu == gpu
                 && self.channels[i].client == client
                 && (self.channels[i].channel_handle == handle
                     || self.channels[i].tsg_handle == handle)
@@ -4160,6 +4164,7 @@ mod tests {
 
         // Simulate partial allocation-time 0x2080_1210 failure: CILP ok, GFXP failed
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0061,
             0x30,
             Some(ChannelModeWriteResult::Rejected),
@@ -4176,6 +4181,7 @@ mod tests {
         assert!(st.preempt_needs_sync);
         // Complete GFXP on retry
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0061,
             0x30,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
@@ -4203,6 +4209,7 @@ mod tests {
 
         // Once WFI is applied, further realtime change (-15 -> -20) skips redundant WFI writes
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0061,
             0x30,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Wfi)),
@@ -4267,6 +4274,7 @@ mod tests {
         // channel retry must NOT send a second nonblocking preempt
         let _ = tbl.attach_channel(0xc1d0_0062, 0x10, 0x30, true).unwrap();
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0062,
             0x30,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Wfi)),
@@ -4279,6 +4287,7 @@ mod tests {
         assert!(demote2.sched_now);
         assert!(demote2.preempt_now);
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0062,
             0x30,
             Some(ChannelModeWriteResult::Rejected),
@@ -4455,6 +4464,7 @@ mod tests {
         tbl.confirm_tsg_applied(0xc1d0_0072, 0x10, init);
         let _ = tbl.attach_channel(0xc1d0_0072, 0x10, 0x30, true).unwrap();
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0072,
             0x30,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
@@ -4597,6 +4607,7 @@ mod tests {
         tbl.set_tsg_subdevice(0xc1d0_0075, 0x10, 0x2080);
         let _ = tbl.attach_channel(0xc1d0_0075, 0x10, 0x31, true).unwrap();
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0075,
             0x31,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
@@ -4604,6 +4615,7 @@ mod tests {
         );
         // Complete channel 0x30 as well -> table is clean.
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0075,
             0x30,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
@@ -4635,6 +4647,7 @@ mod tests {
 
         // Ambiguous transport timeout on CILP_SET marks compute_unknown=true while keeping None.
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0076,
             0x30,
             None,
@@ -4661,6 +4674,7 @@ mod tests {
         // preserves None meaning hardware-default Wfi and skips Wfi when desired returns to Wfi.
         let _ = tbl.attach_channel(0xc1d0_0076, 0x10, 0x31, true).unwrap();
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0076,
             0x31,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Wfi)),
@@ -5899,6 +5913,7 @@ mod tests {
         assert!(sync.channel_preempt_now);
         assert_eq!(sync.policy.gfx_preempt_mode, GfxPreemptMode::Gfxp);
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_6200,
             0x30,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
@@ -6108,13 +6123,24 @@ mod tests {
             tbl.pid_summary(0).unwrap().applied_preempt,
             PreemptionHint::WFI
         );
-        tbl.observe_channel_preempt_ioctl(CLIENT, 0x12, None, Some(ComputePreemptMode::Cilp));
+        // The same client number and handle on another GPU name another program's channels.
+        tbl.observe_channel_preempt_ioctl(0, CLIENT, 0x12, None, Some(ComputePreemptMode::Cilp));
+        tbl.record_channel_preempt_result(
+            0,
+            CLIENT,
+            0x12,
+            None,
+            Some(ChannelModeWriteResult::Unknown),
+        );
+        let first = tbl.channel_preempt_state(CLIENT, 0x19).unwrap();
+        assert!(first.applied_compute.is_none() && !first.compute_unknown);
+        tbl.observe_channel_preempt_ioctl(1, CLIENT, 0x12, None, Some(ComputePreemptMode::Cilp));
         assert_eq!(
             tbl.pid_summary(0).unwrap().applied_preempt.compute,
             ComputePreemptMode::Cilp
         );
         // A request for one channel leaves the other alone; the summary shows the weakest mode.
-        tbl.observe_channel_preempt_ioctl(CLIENT, 0x1f, None, Some(ComputePreemptMode::Cta));
+        tbl.observe_channel_preempt_ioctl(1, CLIENT, 0x1f, None, Some(ComputePreemptMode::Cta));
         assert_eq!(
             tbl.pid_summary(0).unwrap().applied_preempt.compute,
             ComputePreemptMode::Cta
@@ -6127,6 +6153,7 @@ mod tests {
         );
         // An unanswered group request leaves no channel with a confirmed mode, until the next answer.
         tbl.record_channel_preempt_result(
+            1,
             CLIENT,
             0x12,
             None,
@@ -6143,7 +6170,7 @@ mod tests {
             tbl.pid_summary(0).unwrap().applied_preempt,
             PreemptionHint::WFI
         );
-        tbl.observe_channel_preempt_ioctl(CLIENT, 0x12, None, Some(ComputePreemptMode::Cilp));
+        tbl.observe_channel_preempt_ioctl(1, CLIENT, 0x12, None, Some(ComputePreemptMode::Cilp));
         assert_eq!(
             tbl.pid_summary(0).unwrap().applied_preempt.compute,
             ComputePreemptMode::Cilp
@@ -6612,6 +6639,7 @@ mod tests {
         );
 
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_9103,
             0x33,
             Some(ChannelModeWriteResult::Rejected),
@@ -6626,6 +6654,7 @@ mod tests {
         );
 
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_9103,
             0x33,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
@@ -6642,6 +6671,7 @@ mod tests {
             PreemptionHint::WFI
         );
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_9103,
             0x34,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
