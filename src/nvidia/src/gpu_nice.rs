@@ -1880,7 +1880,8 @@ impl GpuNiceTable {
         None
     }
 
-    /// Records the outcome of applying `0x2080_1210` preemption modes to a channel.
+    /// Records the outcome of applying `0x2080_1210` preemption modes to `handle`: a channel, or a
+    /// group and then all its channels.
     ///
     /// On confirmed rejection (`Rejected`), leaves the corresponding `applied_*` field unchanged
     /// and sets `preempt_needs_sync = true`. On post-publication ambiguity (`Unknown`), marks the
@@ -1890,7 +1891,7 @@ impl GpuNiceTable {
     pub fn record_channel_preempt_result(
         &mut self,
         client: u32,
-        channel_handle: u32,
+        handle: u32,
         gfx_result: Option<ChannelModeWriteResult<GfxPreemptMode>>,
         compute_result: Option<ChannelModeWriteResult<ComputePreemptMode>>,
     ) {
@@ -1900,7 +1901,8 @@ impl GpuNiceTable {
         while i < MAX_TRACKED_CHANNELS {
             if self.channels[i].active
                 && self.channels[i].client == client
-                && self.channels[i].channel_handle == channel_handle
+                && (self.channels[i].channel_handle == handle
+                    || self.channels[i].tsg_handle == handle)
             {
                 tsg_handle = self.channels[i].tsg_handle;
                 match gfx_result {
@@ -1929,7 +1931,6 @@ impl GpuNiceTable {
                 }
                 self.channels[i].preempt_needs_sync =
                     failed || self.channels[i].gfx_unknown || self.channels[i].compute_unknown;
-                break;
             }
             i += 1;
         }
@@ -3470,9 +3471,14 @@ impl GpuNiceTable {
                                     && (self.tsgs[t].engine_kind == EngineKind::Graphics
                                         || ch.has_gr_object)
                                 {
-                                    let ch_gfx = ch.applied_gfx.unwrap_or(GfxPreemptMode::Wfi);
-                                    let ch_compute =
-                                        ch.applied_compute.unwrap_or(ComputePreemptMode::Wfi);
+                                    let ch_gfx = ch
+                                        .applied_gfx
+                                        .filter(|_| !ch.gfx_unknown)
+                                        .unwrap_or(GfxPreemptMode::Wfi);
+                                    let ch_compute = ch
+                                        .applied_compute
+                                        .filter(|_| !ch.compute_unknown)
+                                        .unwrap_or(ComputePreemptMode::Wfi);
                                     applied_preempt = Some(match applied_preempt {
                                         None => PreemptionHint {
                                             gfx: ch_gfx,
@@ -6118,6 +6124,29 @@ mod tests {
                 .unwrap()
                 .applied_compute,
             Some(ComputePreemptMode::Cilp)
+        );
+        // An unanswered group request leaves no channel with a confirmed mode, until the next answer.
+        tbl.record_channel_preempt_result(
+            CLIENT,
+            0x12,
+            None,
+            Some(ChannelModeWriteResult::Unknown),
+        );
+        for channel in [0x19, 0x1f] {
+            assert!(
+                tbl.channel_preempt_state(CLIENT, channel)
+                    .unwrap()
+                    .compute_unknown
+            );
+        }
+        assert_eq!(
+            tbl.pid_summary(0).unwrap().applied_preempt,
+            PreemptionHint::WFI
+        );
+        tbl.observe_channel_preempt_ioctl(CLIENT, 0x12, None, Some(ComputePreemptMode::Cilp));
+        assert_eq!(
+            tbl.pid_summary(0).unwrap().applied_preempt.compute,
+            ComputePreemptMode::Cilp
         );
     }
 
