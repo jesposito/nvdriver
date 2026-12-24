@@ -6027,6 +6027,14 @@ static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *dev)
 	       dev->dsc_teardown_fec_ready_mask;
 }
 
+/* Commit-side update of the retry mask: a closing device sets bits in it under the same lock. */
+static void kms_dp_update_head_cleanup(struct nv_rs_kms_head_state *hs, u32 set, u32 clear)
+{
+	mutex_lock(&nv_rs_kms_lock);
+	hs->hw_pending_cleanup_dpy_mask = (hs->hw_pending_cleanup_dpy_mask | set) & ~clear;
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)
 {
 	u32 mask;
@@ -7024,10 +7032,10 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
 			}
 		}
 		if (owned_elsewhere) {
-			hs->hw_pending_cleanup_dpy_mask &= ~dpy;
+			kms_dp_update_head_cleanup(hs, 0U, dpy);
 		} else if ((kms_dp_pending_dsc_mask(dev) & dpy) == 0U ||
 			   kms_dp_teardown_dsc_gsp(dev, dpy)) {
-			hs->hw_pending_cleanup_dpy_mask &= ~dpy;
+			kms_dp_update_head_cleanup(hs, 0U, dpy);
 		} else {
 			all_ok = false;
 		}
@@ -7041,11 +7049,11 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *dev,
 {
 	if ((kms_dp_pending_dsc_mask(dev) & dpy_id) != 0U) {
 		if (!kms_dp_teardown_dsc_gsp(dev, dpy_id))
-			hs->hw_pending_cleanup_dpy_mask |= dpy_id;
+			kms_dp_update_head_cleanup(hs, dpy_id, 0U);
 		else
-			hs->hw_pending_cleanup_dpy_mask &= ~dpy_id;
+			kms_dp_update_head_cleanup(hs, 0U, dpy_id);
 	} else {
-		hs->hw_pending_cleanup_dpy_mask &= ~dpy_id;
+		kms_dp_update_head_cleanup(hs, 0U, dpy_id);
 	}
 }
 
@@ -7709,12 +7717,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (prev_dsc)
 				kms_dp_mark_dsc_cleanup(dev, prev_dpy, prev_dpy, prev_dpy);
 			if (!kms_dp_teardown_dsc_gsp(dev, prev_dpy)) {
-				hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
+				kms_dp_update_head_cleanup(hs, prev_dpy, 0U);
 				hs->hw_dsc_enabled = false;
 				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 				return -EBUSY;
 			}
-			hs->hw_pending_cleanup_dpy_mask &= ~prev_dpy;
+			kms_dp_update_head_cleanup(hs, 0U, prev_dpy);
 		}
 		hs->hw_active = false;
 		hs->hw_detach_pending = false;
@@ -7893,9 +7901,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 			if ((kms_dp_pending_dsc_mask(dev) & old_dpy) != 0U &&
 			    !kms_dp_teardown_dsc_gsp(dev, old_dpy)) {
-				hs->hw_pending_cleanup_dpy_mask |= old_dpy;
+				kms_dp_update_head_cleanup(hs, old_dpy, 0U);
 			} else {
-				hs->hw_pending_cleanup_dpy_mask &= ~old_dpy;
+				kms_dp_update_head_cleanup(hs, 0U, old_dpy);
 			}
 			hs->hw_dpy_id = 0;
 			hs->hw_disable_cleanup_pending = false;
@@ -7938,13 +7946,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		    !(sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B) &&
 		    (kms_dp_pending_dsc_mask(dev) & commit->dpy_id) != 0U) {
 			if (!kms_dp_teardown_dsc_gsp(dev, commit->dpy_id)) {
-				hs->hw_pending_cleanup_dpy_mask |= commit->dpy_id;
+				kms_dp_update_head_cleanup(hs, commit->dpy_id, 0U);
 				hs->hw_active = false;
 				hs->hw_dsc_enabled = false;
 				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 				return -EIO;
 			}
-			hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
+			kms_dp_update_head_cleanup(hs, 0U, commit->dpy_id);
 		}
 		if (!adopted && !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put,
 						   hs->pending_dsc_plan.dsc_enabled ? 720U : 400U)) {
@@ -8082,7 +8090,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_detach_pending = false;
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = commit->dpy_id;
-		hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
+		kms_dp_update_head_cleanup(hs, 0U, commit->dpy_id);
 		{
 			u32 oh_idx;
 
@@ -8090,7 +8098,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_head_state *oh = &dev->heads[oh_idx];
 
 				if (oh_idx != head) {
-					oh->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
+					kms_dp_update_head_cleanup(oh, 0U, commit->dpy_id);
 					/* SOR_SET_CTRL now names this head alone (stock or.ownerHeadMask). */
 					if (oh->hw_sor == sor)
 						oh->hw_sor = NVDISP_SOR_NONE;

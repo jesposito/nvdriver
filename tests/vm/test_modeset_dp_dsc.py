@@ -2458,7 +2458,9 @@ fn main() {{
         needs_quiesce_fn = extract_function(
             source, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"
         )
-        drain_fn = extract_function(source, "static bool kms_dp_drain_head_pending_mask(")
+        drain_fn = extract_function(source, "static void kms_dp_update_head_cleanup(") + "\n" + extract_function(
+            source, "static bool kms_dp_drain_head_pending_mask("
+        )
         quiesce_enable_fn = extract_function(
             source, "static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t    u32 head, u32 new_dpy_id)\n{"
         )
@@ -4050,6 +4052,46 @@ int main(void) {{
             )
             subprocess.run([probe], cwd=tmp, check=True, timeout=15)
 
+    def test_head_cleanup_update_keeps_bits_set_by_a_closing_device(self):
+        source = MODESET_SOURCE.read_text()
+        update_fn = extract_function(source, "static void kms_dp_update_head_cleanup(")
+        for name in (
+            "static bool kms_dp_drain_head_pending_mask(",
+            "static void kms_dp_record_rollback_cleanup(",
+            "static int kms_hw_commit_head(",
+        ):
+            self.assertNotRegex(extract_function(source, name), r"hw_pending_cleanup_dpy_mask\s*(\||&)?=[^=]")
+        harness = f"""
+#include <assert.h>
+#include <stdint.h>
+typedef uint32_t u32;
+struct nv_rs_kms_head_state {{ u32 hw_pending_cleanup_dpy_mask; }};
+static struct nv_rs_kms_head_state head;
+static int nv_rs_kms_lock, held;
+/* The closing device adds 0x2000 while the commit waits for the lock. */
+static void mutex_lock(int *m) {{ (void)m; assert(!held++); head.hw_pending_cleanup_dpy_mask |= 0x2000U; }}
+static void mutex_unlock(int *m) {{ (void)m; assert(held-- == 1); }}
+{update_fn}
+int main(void)
+{{
+    head.hw_pending_cleanup_dpy_mask = 0x0800U;
+    kms_dp_update_head_cleanup(&head, 0U, 0x0800U);
+    assert(head.hw_pending_cleanup_dpy_mask == 0x2000U && !held);
+    kms_dp_update_head_cleanup(&head, 0x0400U, 0U);
+    assert(head.hw_pending_cleanup_dpy_mask == 0x2400U && !held);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "probe"
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([probe], cwd=tmp, check=True)
+
     def test_rebind_preserves_old_head_cleanup_until_handoff(self):
         source = MODESET_SOURCE.read_text()
         mark_fn = extract_function(
@@ -4061,7 +4103,9 @@ int main(void) {{
         needs_quiesce_fn = extract_function(
             source, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"
         )
-        drain_fn = extract_function(source, "static bool kms_dp_drain_head_pending_mask(")
+        drain_fn = extract_function(source, "static void kms_dp_update_head_cleanup(") + "\n" + extract_function(
+            source, "static bool kms_dp_drain_head_pending_mask("
+        )
         rollback_fn = extract_function(source, "static void kms_dp_record_rollback_cleanup(")
         quiesce_enable_fn = extract_function(
             source, "static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t    u32 head, u32 new_dpy_id)\n{"
