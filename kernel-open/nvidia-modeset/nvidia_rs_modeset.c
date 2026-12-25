@@ -1008,7 +1008,7 @@ struct nv_rs_kms_device {
 	 * and link training read this and do not issue AUX. */
 	struct nv_rs_kms_dp_sink dp_sink[32];
 	/* Observation generation from the connection sample. A later sample
-	 * bumps this under conn_probe_lock; a store with an older gen is dropped. */
+	 * bumps this under nv_rs_dp_sink_lock; a store with an older gen is dropped. */
 	u32 dp_sink_gen[32];
 	struct nv_rs_kms_gpu_caps caps;
 	bool notify_ready;
@@ -1061,7 +1061,7 @@ struct nv_rs_kms_device {
 	struct mutex commit_lock;
 	/* One per displayId bit (kms_dp_aux_mutex), held across a whole AUX sequence of that output: capability
 	 * refresh, link training with its DSC/FEC enable, DSC/FEC teardown, EDID read. Never two at once.
-	 * Lock order: nv_rs_kms_open_lock -> commit_lock -> dp_aux_lock -> conn_probe_lock ->
+	 * Lock order: nv_rs_kms_open_lock -> commit_lock -> conn_probe_lock -> dp_aux_lock ->
 	 * nv_rs_kms_lock -> nv_rs_dp_sink_lock. Training can hold it for over a second, so no IRQ thread takes it.
 	 * stock divergence SD-44: stock holds one nvkms_lock for all outputs. */
 	struct mutex dp_aux_lock[32];
@@ -6250,14 +6250,18 @@ static void kms_dp_sink_make_fake(struct nv_rs_kms_dp_sink *slot)
 	slot->lanes = KMS_DP_FAKE_LANES;
 }
 
-/* Caller holds conn_probe_lock. Generation 0 is reserved so a store can reject
- * an unset observation. */
+/* Caller holds conn_probe_lock, which orders samples. nv_rs_dp_sink_lock guards the
+ * value. Generation 0 is reserved so a store can reject an unset observation. */
 static u32 kms_dp_sink_bump_obs_locked(struct nv_rs_kms_device *dev, u32 bit)
 {
-	dev->dp_sink_gen[bit]++;
-	if (dev->dp_sink_gen[bit] == 0U)
-		dev->dp_sink_gen[bit] = 1U;
-	return dev->dp_sink_gen[bit];
+	u32 gen;
+
+	mutex_lock(&nv_rs_dp_sink_lock);
+	gen = ++dev->dp_sink_gen[bit];
+	if (gen == 0U)
+		gen = dev->dp_sink_gen[bit] = 1U;
+	mutex_unlock(&nv_rs_dp_sink_lock);
+	return gen;
 }
 
 /* Bump the observation generation under conn_probe_lock. Callers that already
@@ -6275,6 +6279,7 @@ static u32 kms_dp_sink_begin_obs(struct nv_rs_kms_device *dev, u32 dpy_id)
 	return gen;
 }
 
+/* The caller holds dp_aux_lock, so this must not take conn_probe_lock. */
 static void kms_dp_sink_store(struct nv_rs_kms_device *dev, u32 dpy_id,
 			      const struct nv_rs_kms_dp_sink *slot, u32 gen)
 {
@@ -6282,15 +6287,10 @@ static void kms_dp_sink_store(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 	if (!dev || !slot || idx < 0 || gen == 0U)
 		return;
-	mutex_lock(&dev->conn_probe_lock);
-	if (dev->dp_sink_gen[idx] != gen) {
-		mutex_unlock(&dev->conn_probe_lock);
-		return;
-	}
 	mutex_lock(&nv_rs_dp_sink_lock);
-	dev->dp_sink[idx] = *slot;
+	if (dev->dp_sink_gen[idx] == gen)
+		dev->dp_sink[idx] = *slot;
 	mutex_unlock(&nv_rs_dp_sink_lock);
-	mutex_unlock(&dev->conn_probe_lock);
 }
 
 static void kms_dp_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
