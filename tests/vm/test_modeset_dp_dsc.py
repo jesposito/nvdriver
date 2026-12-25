@@ -2154,15 +2154,34 @@ int main(void) {
     assert(next.hdmi.bpc == 10 && next.hdmi.frl_rate == 3 && !st.mode_changed);
     assert(mock_confirmed_only && request.checked_signals == BIT(0) && request.signal[0].type == NV_RS_KMS_CONN_HDMI);
     mock_output.frl_rate = 4;
-    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
+    prev.base.active = true;
+    prev.hdmi_fb_format = fmt8.format;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
     mock_output = (struct nv_rs_hdmi_output){ .bpc = 8 };
-    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
     st.async_flip = false;
     request.captured = true;
-    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
     assert(mock_confirmed_only);
     assert(!st.mode_changed && !request.hdmi_modeset);
     request.captured = false;
+    /* The sink changed under a plain flip: retry, the request is not at fault. */
+    request.base.allow_modeset = false;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
+    assert(!st.mode_changed && !request.hdmi_modeset);
+    mock_validate_rc = -EINVAL;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
+    /* A new surface format is the request's own doing. */
+    mock_new_ps = &ps10;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
+    mock_new_ps = &ps8;
+    /* So is a new mode, unless the check before the commit took it. */
+    request.base.allow_modeset = st.needs_modeset = true;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
+    request.captured = true;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
+    request.captured = st.needs_modeset = false;
+    mock_validate_rc = 0;
     assert(!nv_rs_crtc_atomic_check(&crtc, &request.base));
     assert(st.mode_changed && request.hdmi_modeset && next.hdmi.bpc == 8);
     request.captured = true;
@@ -2187,7 +2206,7 @@ int main(void) {
     assert(status == DRM_LINK_STATUS_BAD && hotplug == 1);
     st.mode_changed = request.hdmi_modeset = false;
     st.async_flip = true;
-    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
     st.async_flip = false;
     assert(!nv_rs_crtc_atomic_check(&crtc, &request.base));
     assert(st.mode_changed && request.hdmi_modeset);
@@ -3988,10 +4007,10 @@ int main(void) {{
     state.checked_signals = BIT(1);
     state.signal[1] = nv_rs_drm_signal(&nv.connectors[1]);
     nv.connectors[1].info.type = NV_RS_KMS_CONN_DP;
-    assert(nv_rs_drm_commit_checked(&drm, &state.base, true) == -EINVAL);
+    assert(nv_rs_drm_commit_checked(&drm, &state.base, true) == -EBUSY);
     nv.connectors[1].info = conns[0];
     nv.connectors[1].info.sor_index++;
-    assert(nv_rs_drm_commit_checked(&drm, &state.base, true) == -EINVAL);
+    assert(nv_rs_drm_commit_checked(&drm, &state.base, true) == -EBUSY);
     assert(!readers && !queue_calls && !state.hdmi_pins && !state.captured);
     nv.connectors[1].info = conns[0];
     nv.kms_dev = NULL;
@@ -4031,7 +4050,7 @@ int main(void) {{
     assert(sink_calls == 11 && dev.hdmi.pins[13] == 1);
     /* The failed request was checked as HDMI. Retrying as DP needs a
      * fresh check, while the other HDMI commit keeps its original pin. */
-    assert(nv_rs_drm_commit_checked(&drm, &third.base, true) == -EINVAL);
+    assert(nv_rs_drm_commit_checked(&drm, &third.base, true) == -EBUSY);
     assert(queue_calls == 3 && dev.hdmi.pins[13] == 1);
     third.signal[1] = nv_rs_drm_signal(&nv.connectors[1]);
     assert(!nv_rs_drm_commit_checked(&drm, &third.base, true));
@@ -4043,7 +4062,7 @@ int main(void) {{
     assert(!dev.hdmi_link[13].max_tmds_mhz);
     /* The latest completed probe retired that HDMI display. A submitter
      * that sampled the old DRM type may not pin it or swap state. */
-    assert(nv_rs_drm_commit_checked(&drm, &state.base, true) == -ENODEV);
+    assert(nv_rs_drm_commit_checked(&drm, &state.base, true) == -EBUSY);
     assert(!dev.hdmi.pins[13] && !state.captured);
     state.base.async_update = true;
     assert(!nv_rs_drm_commit_checked(&drm, &state.base, true) && !dev.hdmi.pins[13]);
@@ -6271,18 +6290,21 @@ int main(void) {{
     struct nv_rs_kms_mode_timings tmds = m_4k120;
     struct nv_rs_hdmi_output out;
     tmds.pixel_clock_khz = 594000U;
-    assert(kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out) == -EINVAL);
+    assert(kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out) == -EBUSY);
     /* The selected EDID remains authoritative for discovery and
      * TEST_ONLY. A failed SET must not authorize 594 MHz programming. */
     dev.hdmi_edid_link[0].max_tmds_mhz = 600;
     assert(!kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, false, NULL));
     assert(!kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, false, &out));
     assert(out.bpc == 8 && !out.frl_rate);
+    assert(kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out) == -EBUSY);
+    /* A known sink that cannot carry the mode is final. */
+    dev.hdmi_link[0].max_tmds_mhz = 340;
     assert(kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out) == -EINVAL);
     dev.hdmi_link[0].max_tmds_mhz = 600;
     dev.hdmi_link[0].dc30 = 1;
     assert(kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out) == 0);
-    assert(kms_validate_output_bpc_locked(&dev, 2U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out) == -EINVAL);
+    assert(kms_validate_output_bpc_locked(&dev, 2U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out) == -EBUSY);
     tmds.pixel_clock_khz = 497750U; /* GA104 XB30 surface, HDMI 2.0, #737 */
     assert(kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 10, NULL, true, &out) == 0);
     assert(out.bpc == 8 && !out.frl_rate);

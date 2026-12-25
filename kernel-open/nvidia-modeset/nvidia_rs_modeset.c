@@ -7974,7 +7974,10 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 			is_10bpc, dev->caps.is_gsp_rm);
 		if (hdmi)
 			*hdmi = output;
-		return output.bpc ? 0 : -EINVAL;
+		if (output.bpc)
+			return 0;
+		/* An empty link means a plug event retired the sink. The mode may fit the next EDID. */
+		return link.max_tmds_mhz ? -EINVAL : -EBUSY;
 	}
 	if (connector_type != NV_RS_KMS_CONN_DP &&
 	    connector_type != NV_RS_KMS_CONN_EDP)

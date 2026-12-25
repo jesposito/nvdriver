@@ -179,11 +179,9 @@ impl HdmiSinks {
     /// that raced a newer sample can retry once the previous users drain.
     pub fn hold(&mut self, mask: u32, acquire: bool, probed: bool) -> i32 {
         if acquire {
-            if mask & (self.deferred | self.revoked) != 0 {
+            let gone = if probed { !self.connected } else { 0 };
+            if mask & (self.deferred | self.revoked | gone) != 0 {
                 return EBUSY;
-            }
-            if probed && mask & !self.connected != 0 {
-                return -19; // -ENODEV
             }
         }
         let mut bits = mask;
@@ -371,7 +369,7 @@ mod tests {
     fn failed_multi_display_requests_do_not_change_any_hold() {
         let mut sinks = HdmiSinks::default();
         sinks.probe(3, 3, 3);
-        assert_eq!(sinks.hold(5, true, true), -19);
+        assert_eq!(sinks.hold(5, true, true), EBUSY);
         assert_eq!(sinks.pins[0], 0);
         assert_eq!(sinks.hold(1, true, true), 0);
         assert_eq!(sinks.hold(3, false, true), EINVAL);

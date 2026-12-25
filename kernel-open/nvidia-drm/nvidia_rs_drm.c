@@ -4567,6 +4567,8 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 			u32 dpy_id = 0U, ci;
 			u32 fb_format = 0U, old_fb_format = 0U;
 			bool hdmi_failed = false;
+			bool same_output;
+			int rc;
 			bool need_validate = drm_atomic_crtc_needs_modeset(crtc_state) ||
 					  (old && nv_rs_crtc_state(old)->hdmi.bpc);
 
@@ -4609,6 +4611,12 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 				fb_format = nv_rs_crtc_state(old)->hdmi_fb_format;
 			nv_rs_crtc_state(crtc_state)->hdmi_fb_format =
 				signal.type == NV_RS_KMS_CONN_HDMI ? fb_format : 0;
+			/* Only the sink can have changed since this output was accepted.
+			 * -EBUSY asks the compositor to retry, -EINVAL faults the request. */
+			same_output = commit->captured ||
+				(signal.type == NV_RS_KMS_CONN_HDMI && old && old->active &&
+				 !drm_atomic_crtc_needs_modeset(crtc_state) &&
+				 fb_format == nv_rs_crtc_state(old)->hdmi_fb_format);
 			/* HDMI limits can change under a same-format page flip.
 			 * Its selector is local, with no RM or AUX round trip. */
 			if (need_validate || signal.type == NV_RS_KMS_CONN_HDMI) {
@@ -4623,10 +4631,11 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 					crtc_state->async_flip || !state->allow_modeset;
 
 				nv_rs_drm_mode_to_kms_timings(&crtc_state->adjusted_mode, &tm);
-				if (nv_kms.validate_mode(kms, dpy_id, signal.type,
-							 signal.sor_index, &tm, fb_format,
-							 confirmed_only, &hdmi) != 0)
-					return -EINVAL;
+				rc = nv_kms.validate_mode(kms, dpy_id, signal.type,
+							  signal.sor_index, &tm, fb_format,
+							  confirmed_only, &hdmi);
+				if (rc)
+					return same_output ? -EBUSY : rc;
 				if (!confirmed_only && signal.type == NV_RS_KMS_CONN_HDMI)
 					commit->hdmi_retry |= dpy_id;
 			}
@@ -4638,7 +4647,10 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 				/* A tearing flip cannot retrain. If the held recheck
 				 * discovers the change, it is too late to expand this
 				 * transaction. Fail before swapping any state. */
-				if (crtc_state->async_flip || commit->captured)
+				if (same_output && (crtc_state->async_flip || commit->captured ||
+						    !state->allow_modeset))
+					return -EBUSY;
+				if (crtc_state->async_flip)
 					return -EINVAL;
 				crtc_state->mode_changed = true;
 				commit->hdmi_modeset = true;
@@ -4685,7 +4697,7 @@ static int nv_rs_drm_capture_signals(struct nv_rs_drm_device *nv_dev,
 		if ((commit->checked_signals & BIT(ci)) &&
 		    (sig.type == NV_RS_KMS_CONN_HDMI || checked.type == NV_RS_KMS_CONN_HDMI) &&
 		    (sig.type != checked.type || sig.sor_index != checked.sor_index))
-			return -EINVAL;
+			return -EBUSY;
 		commit->signal[ci] = sig;
 	}
 	commit->captured = true;
