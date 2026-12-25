@@ -124,7 +124,16 @@ static const struct drm_edid *drm_edid_read_custom(struct drm_connector *c,
 #define drm_edid_connector_add_modes(c) mode_count
 #define drm_edid_free(e) ((void)(e))
 #else
-#define drm_connector_update_edid_property(c, e) set_blob(c, e, length)
+static u8 block_sum(const u8 *b) { u8 s = 0; for (int i = 0; i < EDID_BLOCK_BYTES; i++) s += b[i]; return s; }
+/* The kernel sizes its copy from the extension count and is not told how much was read. */
+static int update_property(struct drm_connector *c, const struct edid *e)
+{
+    const u8 *b = (const u8 *)e;
+    size_t size = b ? (1U + b[EDID_EXTENSION_COUNT]) * EDID_BLOCK_BYTES : 0;
+    assert(size <= length && (!b || block_sum(b) == (u8)(marker + 1)));
+    return set_blob(c, e, size);
+}
+#define drm_connector_update_edid_property(c, e) update_property(c, e)
 #define drm_add_edid_modes(c, e) mode_count
 #endif
 #define drm_add_modes_noedid(c, w, h) ((w) == 1920 && (h) == 1080 ? 2 : 0)

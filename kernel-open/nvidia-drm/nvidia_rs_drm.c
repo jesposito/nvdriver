@@ -5305,6 +5305,11 @@ static int nv_rs_conn_get_modes_kms(struct drm_connector *connector,
 		else
 			drm_edid_connector_update(connector, NULL);
 #else
+		/* These helpers trust the extension count. Keep the base block's checksum. */
+		if (len >= 128 && edid_buf[0x7e] > len / 128 - 1) {
+			edid_buf[0x7f] += edid_buf[0x7e] - (len / 128 - 1);
+			edid_buf[0x7e] = len / 128 - 1;
+		}
 		if (len >= 128 && !drm_connector_update_edid_property(connector,
 								(const struct edid *)edid_buf))
 			blob = connector->edid_blob_ptr;
