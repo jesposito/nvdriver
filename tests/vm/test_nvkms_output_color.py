@@ -77,8 +77,10 @@ static int link_rc, links;
 static bool link_10bpc;
 static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy, u32 type, u32 sor,
                                     const struct nv_rs_kms_mode_timings *mode,
-                                    const struct nv_rs_kms_dp_sink *sink, bool is_10bpc)
+                                    const struct nv_rs_kms_dp_sink *sink, bool is_10bpc,
+                                    bool confirmed_only, const void *hdmi)
 {
+    assert(!confirmed_only && !hdmi);
     assert(dev == &kms && nv_rs_kms_lock == 1 && dpy == 4 && type == NV_RS_KMS_CONN_DP && sor == 2);
     assert(sink->state == 4 && mode->pixel_clock_khz == 594000 && mode->hdisplay == 3840 && mode->vtotal == 2250);
     links++;
