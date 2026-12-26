@@ -12941,7 +12941,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
-    /* An allocation of video memory (stock divergence SD-278) or, with lock_park, a control (SD-1866) may release
+    /* An allocation of video memory (stock divergence SD-278) or, with lock_park, a control (SD-289) may release
      * nv_rs_rmapi_lock in here for a while. */
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,

@@ -15511,7 +15511,7 @@ unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
     }
 }
 
-/// `run` for an RM_CONTROL: GSP-RM may answer it while the node's lock is free (stock divergence SD-1866).
+/// `run` for an RM_CONTROL: GSP-RM may answer it while the node's lock is free (stock divergence SD-289).
 ///
 /// # Safety
 /// As [`with_unlocked_scrub_wait`].
