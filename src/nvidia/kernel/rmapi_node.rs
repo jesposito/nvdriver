@@ -12996,27 +12996,36 @@ fn test_block(len: usize, words: &[(usize, u32)]) -> std::vec::Vec<u8> {
 /// The test owns `node`, and no reference into it lives.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 pub(crate) unsafe fn test_client(node: *mut Node, gpu: u32, owner: u64, root: u32, sub: u32) -> u32 {
-    use nv_rs_core::le::idx::{put_u32, u32 as rd};
-    use nv_rs_core::rmapi::{channel::NoEngine, escape, memory::NoOs};
     // SAFETY: as the caller promises.
-    let node = unsafe { &mut *node };
-    node.gpu_open(gpu).unwrap();
-    let caller = Caller { owner, pid: 0, admin: true, gpu_access: u32::MAX, pinned: false };
-    let call = Call { caller, escape: escape::RM_ALLOC, control_node: true };
-    let mut alloc = |words: &[(usize, u32)], params: &mut [u8]| {
-        let mut top = test_block(48, words);
-        put_u32(&mut top, 16, u32::from(!params.is_empty()));
-        let mut writes = UserWrites::default();
-        node.execute_full_kernel(&mut NoOs, &mut NoEngine, &call, &mut top, params, &mut [], &mut writes);
-        assert_eq!(rd(&top, 40), 0, "{words:x?}");
-        rd(&top, 8)
-    };
+    unsafe { (*node).gpu_open(gpu).unwrap() };
+    // SAFETY: as the caller promises.
+    let alloc = |words: &[(usize, u32)], params: &mut [u8]| unsafe { test_alloc(node, owner, words, params) };
     let client = alloc(&[(0, root), (12, 0x41)], &mut []);
     let device = client ^ 0x80_0000;
     let mut params = test_block(56, &[(0, gpu), (4, client), (48, 2)]);
     alloc(&[(0, client), (4, client), (8, device), (12, 0x80)], &mut params);
     alloc(&[(0, client), (4, device), (8, sub), (12, 0x2080)], &mut [0; 4]);
     client
+}
+
+/// An RM_ALLOC of file `owner` that changes only the node, with `words` in its top block. Returns the new handle.
+///
+/// # Safety
+/// As [`test_client`].
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+pub(crate) unsafe fn test_alloc(node: *mut Node, owner: u64, words: &[(usize, u32)], params: &mut [u8]) -> u32 {
+    use nv_rs_core::le::idx::{put_u32, u32 as rd};
+    use nv_rs_core::rmapi::{channel::NoEngine, escape, memory::NoOs};
+    // SAFETY: as the caller promises.
+    let node = unsafe { &mut *node };
+    let caller = Caller { owner, pid: 0, admin: true, gpu_access: u32::MAX, pinned: false };
+    let call = Call { caller, escape: escape::RM_ALLOC, control_node: true };
+    let mut top = test_block(48, words);
+    put_u32(&mut top, 16, u32::from(!params.is_empty()));
+    let mut writes = UserWrites::default();
+    node.execute_full_kernel(&mut NoOs, &mut NoEngine, &call, &mut top, params, &mut [], &mut writes);
+    assert_eq!(rd(&top, 40), 0, "{words:x?}");
+    rd(&top, 8)
 }
 
 /// [`nv_rs_rmapi_execute`] for a call through the control node, without a nested buffer.
@@ -16206,7 +16215,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         }
         #[cfg(not(nv_rs_edu_guest))]
         if escape == nv_rs_core::rmapi::escape::RM_CONTROL && nv_rs_rmapi_lock_park_enabled() {
-            return with_unlocked_control_wait(node, run);
+            return with_unlocked_control_wait(node, (top, top_length), run);
         }
         run()
     }
@@ -16286,21 +16295,24 @@ unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
     }
 }
 
-/// `run` for an RM_CONTROL: GSP-RM may answer it while the node's lock is free (stock divergence SD-3145).
+/// `run` for an RM_CONTROL: GSP-RM may answer it, for this object only, while the lock is free (stock divergence SD-3145).
 ///
 /// # Safety
 /// As [`with_unlocked_scrub_wait`].
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-unsafe fn with_unlocked_control_wait(node: *mut Node, run: impl Fn() -> i32) -> i32 {
+unsafe fn with_unlocked_control_wait(node: *mut Node, top: (*mut u8, usize), run: impl Fn() -> i32) -> i32 {
     use crate::ga10x_gsp::poll_pausing;
+    use nv_rs_core::le::idx::u32 as word;
     use nv_rs_core::rmapi::gpu::ControlWait;
     // SAFETY: the caller's lock pins the node. Each reference into it ends with its statement, before the lock goes, and
     // the wait returns with the lock.
     unsafe {
-        if !valid(node) {
+        if !valid(node) || top.0.is_null() || top.1 < 8 {
             return run();
         }
+        let (client, handle) = (word(block(top.0, top.1), 0), word(block(top.0, top.1), 4));
+        let object = |node: *mut Node| (*node).server.resource_instance_id(client, handle);
         (*node).classes.control_wait = ControlWait::Outside;
         let result = run();
         // Taken before the lock goes: the field is then the next request's.
@@ -16308,8 +16320,13 @@ unsafe fn with_unlocked_control_wait(node: *mut Node, run: impl Fn() -> i32) -> 
         let ControlWait::Owed { gpu, ticket } = owed else {
             return result;
         };
+        let sent_for = object(node);
         // Uninterruptible, as the wait under the lock is. The request has its own deadline.
         poll_pausing(u64::MAX / 2000, crate::gsp_route::control_wait_over(gpu, ticket), || pause_without_lock());
+        if sent_for.is_none() || object(node) != sent_for {
+            // The second run then finds no reply, and fails without sending.
+            crate::gsp_route::control_wait_abandon(gpu, ticket);
+        }
         (*node).classes.control_wait = owed;
         let result = run();
         if mem::take(&mut (*node).classes.control_wait) == owed {

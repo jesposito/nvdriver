@@ -24334,6 +24334,34 @@ mod tests {
         });
     }
 
+    /// Another thread frees the control's object during the wait and makes a new one with the same handles, on the same
+    /// GPU. The new object does not get the reply for the old one.
+    #[test]
+    fn a_new_object_with_the_handle_does_not_get_the_reply() {
+        let replies: [(u32, &[u8]); 2] =
+            [(fw::function::GSP_RM_CONTROL, &park_reply(0x11)), (fw::function::FREE, &[0; 16])];
+        with_park_programs(true, &replies, |node, written| {
+            while_unlocked(move || {
+                park_gsp().test_replies_written(written);
+                let (owner, client, subdev) = PARK_PROGRAMS[0];
+                let device = client ^ 0x80_0000;
+                let mut top = [0u8; 16];
+                wr(&mut top, 0, client);
+                wr(&mut top, 4, device);
+                wr(&mut top, 8, subdev);
+                park_ioctl(node, owner, 0x29, &mut top, &mut []);
+                assert_eq!(rd(&top, 12), 0);
+                let words = [(0, client), (4, device), (8, subdev), (12, 0x2080)];
+                // SAFETY: the test owns the node, and no reference into it lives.
+                assert_eq!(unsafe { crate::rmapi_node::test_alloc(node, owner, &words, &mut [0; 4]) }, subdev);
+                let new = Mirror { gpu: PARK_GPU, owner, client, object: subdev, parent: client, class: 0x2080, ..EMPTY };
+                assert!(add(new));
+            });
+            assert_eq!(park_control(node, 0, 1), (ST_INVALID_STATE, 1));
+            assert_eq!(park_gsp().test_cmdq_writes(), 2, "the control and the free");
+        });
+    }
+
     #[test]
     fn a_control_that_gsp_rm_never_answers_ends_after_10_s() {
         with_park_programs(true, &[], |node, _| {
