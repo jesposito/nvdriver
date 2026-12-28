@@ -3456,8 +3456,9 @@ impl Ga10xGsp {
                 0,
             );
             // A send that published nothing leaves the ack owed: a deferred event pass sends it again
-            // (ga10x_events::retry sees [`Self::ecc_ack_owed`]), up to ECC_ACK_RETRIES passes.
-            if published || self.ecc_ack_tries >= ECC_ACK_RETRIES {
+            // (ga10x_events::retry sees [`Self::ecc_ack_owed`]), up to ECC_ACK_RETRIES passes. While an RPC is parked
+            // the last of them is its collection's, as it is the waiting RPC's while that one holds the lock.
+            if published || (self.ecc_ack_tries >= ECC_ACK_RETRIES && self.parked == fw::Parked::Free) {
                 self.ecc_acks_owed -= 1;
                 self.ecc_ack_tries = 0;
             }
@@ -4026,8 +4027,7 @@ impl Ga10xGsp {
                 }
             }
             let rptr = self.shm_rd32(self.queues.msgq_read_ptr());
-            let needs_wait = self.head_needs_wait();
-            let read = match needs_wait {
+            let read = match self.head_needs_wait() {
                 // with time left, entered as the synchronous reader enters it: 1 s for its pages
                 Ok(true) if collect && !late => self.recv(1),
                 // the collection's, which has the lock for that long
@@ -4045,7 +4045,8 @@ impl Ga10xGsp {
                 }
                 // a malformed message was dropped, and the reply may be behind it
                 Ok(None) if self.shm_rd32(self.queues.msgq_read_ptr()) != rptr => {}
-                Ok(None) if needs_wait == Ok(true) => return (ended, ParkStop::Unread, late),
+                // by the queue as the read left it, not by the look before the read: what is in it now is unread
+                Ok(None) if self.has_pending_msgq() => return (ended, ParkStop::Unread, late),
                 Ok(None) => return (ended, ParkStop::Other, late),
                 Err(e) => {
                     self.park_fail(e);
@@ -8055,6 +8056,32 @@ fn a_collection_sends_an_owed_ecc_ack() {
         gsp.ecc_acks_owed = 1;
         assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Ok((0, 8))));
         assert_eq!((gsp.ecc_acks_owed, gsp.test_cmdq_writes()), (0, sent + 1));
+    });
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// Deferred passes that run while an RPC is parked do not use up an owed ack: its collection still sends it.
+#[cfg(test)]
+#[test]
+fn passes_during_a_parked_rpc_leave_the_ack_to_its_collection() {
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+    }
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[2; 8])], |gsp| {
+        let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
+        let (q, sent) = (gsp.queues, gsp.test_cmdq_writes());
+        let read = gsp.shm_rd32(q.cmdq_read_ptr());
+        // no room in the command queue, and the last try a pass has
+        gsp.shm_wr32(q.cmdq_read_ptr(), (sent + 1) % q.count).unwrap();
+        (gsp.ecc_acks_owed, gsp.ecc_ack_tries) = (1, ECC_ACK_RETRIES - 1);
+        gsp.flush_async();
+        assert_eq!((gsp.ecc_acks_owed, gsp.test_cmdq_writes()), (1, sent));
+        gsp.shm_wr32(q.cmdq_read_ptr(), read).unwrap();
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Ok((0, 8))));
+        assert_eq!((gsp.ecc_acks_owed, gsp.ecc_ack_tries, gsp.test_cmdq_writes()), (0, 0, sent + 1));
     });
     // SAFETY: as above
     unsafe { fixture_gsp_regs(false) };
