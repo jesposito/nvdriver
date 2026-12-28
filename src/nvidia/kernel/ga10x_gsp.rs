@@ -3959,10 +3959,17 @@ impl Ga10xGsp {
     }
 
     /// Whether GSP-RM's next message is an `EVENT_POST_EVENT`, looked at in place. `None`: there is none to look at.
-    fn next_is_post(&mut self) -> Option<bool> {
+    fn next_is_post(&mut self) -> Result<Option<bool>, i32> {
         let mut head = [0u8; MSGQ_HEAD_BYTES];
-        self.msgq_head(0, &mut head).ok()??;
-        Some(head_is_post(&head))
+        Ok(self.msgq_head(0, &mut head)?.map(|_| head_is_post(&head)))
+    }
+
+    /// Ends the wait of the parked request with the error of a read: as the synchronous wait, no timeout is counted.
+    fn park_fail(&mut self, errno: i32) {
+        if let fw::Parked::Sent { ticket, function, seq, .. } = self.parked {
+            self.mark_stale(function, seq);
+            self.parked = fw::Parked::Failed { ticket, errno };
+        }
     }
 
     /// Reads what GSP-RM has queued, at most 64 messages, without waiting. `true` once `ticket` was answered or is not
@@ -3972,24 +3979,28 @@ impl Ga10xGsp {
         self.park_read(ticket).0
     }
 
-    /// [`Self::park_over`], and whether it stopped at a post that there is no room for, or the error of the read.
-    fn park_read(&mut self, ticket: u32) -> (bool, Result<bool, i32>) {
+    /// [`Self::park_over`], and whether it stopped at a post that there is no room for.
+    fn park_read(&mut self, ticket: u32) -> (bool, bool) {
         let ended = !self.parked.pending(ticket, now_ns()) || self.rpc_refused();
         for _ in 0..64 {
             if !self.parked.is_sent(ticket) {
-                return (true, Ok(false));
+                return (true, false);
             }
             if !self.posted_room() {
                 match self.next_is_post() {
-                    Some(false) => {}
-                    Some(true) => {
+                    Ok(Some(false)) => {}
+                    Ok(Some(true)) => {
                         // the event pass empties the ring while the lock is free
                         // SAFETY: as in `flush_new_ecc_acks`.
                         unsafe { nv_rs_rmapi_engine_events_later() };
-                        return (ended, Ok(true));
+                        return (ended, true);
                     }
                     // a read now could take a post that comes only after this look
-                    None => return (ended, Ok(false)),
+                    Ok(None) => return (ended, false),
+                    Err(e) => {
+                        self.park_fail(e);
+                        return (true, false);
+                    }
                 }
             }
             let rptr = self.shm_rd32(self.queues.msgq_read_ptr());
@@ -4002,11 +4013,14 @@ impl Ga10xGsp {
                 }
                 // a malformed message was dropped, and the reply may be behind it
                 Ok(None) if self.shm_rd32(self.queues.msgq_read_ptr()) != rptr => {}
-                Ok(None) => return (ended, Ok(false)),
-                Err(e) => return (true, Err(e)),
+                Ok(None) => return (ended, false),
+                Err(e) => {
+                    self.park_fail(e);
+                    return (true, false);
+                }
             }
         }
-        (ended || !self.parked.is_sent(ticket), Ok(false))
+        (ended || !self.parked.is_sent(ticket), false)
     }
 
     /// Ends `ticket`: its reply, `(rpc_result, reply bytes)` with up to `rx.len()` copied, or why there is none.
@@ -4014,13 +4028,12 @@ impl Ga10xGsp {
     #[inline(never)]
     pub fn park_collect(&mut self, ticket: u32, rx: &mut [u8]) -> Option<Result<(u32, usize), i32>> {
         // the queue may have moved on, or room come, since the caller's last look
-        let (_, look) = self.park_read(ticket);
-        self.park_end(ticket, look, rx)
+        let (_, behind_post) = self.park_read(ticket);
+        self.park_end(ticket, behind_post, rx)
     }
 
-    /// [`Self::park_collect`] after its last look: `Ok(true)` when it stopped at a post without room, or the error
-    /// of its read, which is returned as the synchronous wait returns it, without counting a timeout.
-    fn park_end(&mut self, ticket: u32, look: Result<bool, i32>, rx: &mut [u8]) -> Option<Result<(u32, usize), i32>> {
+    /// [`Self::park_collect`] after its last look, which stopped at a post without room when `behind_post`.
+    fn park_end(&mut self, ticket: u32, behind_post: bool, rx: &mut [u8]) -> Option<Result<(u32, usize), i32>> {
         Some(match self.parked.take(ticket)? {
             fw::Parked::Answered { result, len, .. } => {
                 let n = len.min(rx.len());
@@ -4029,10 +4042,6 @@ impl Ga10xGsp {
             }
             fw::Parked::Sent { function, seq, deadline_ns, .. } => {
                 self.mark_stale(function, seq);
-                let behind_post = match look {
-                    Ok(behind_post) => behind_post,
-                    Err(e) => return Some(Err(e)),
-                };
                 if self.rpc_refused() {
                     Err(ENODEV)
                 } else if now_ns() < deadline_ns {
@@ -4045,6 +4054,7 @@ impl Ga10xGsp {
                     Err(ETIMEDOUT)
                 }
             }
+            fw::Parked::Failed { errno, .. } => Err(errno),
             fw::Parked::Free => return None,
         })
     }
@@ -7884,7 +7894,7 @@ fn a_parked_reply_behind_a_post_without_room_is_no_timeout() {
 }
 
 /// A read of the queue that fails ends a parked RPC with that error, as the synchronous wait does: no timeout of
-/// GSP-RM is counted.
+/// GSP-RM is counted, also when the read failed in an earlier look, or in the look at a message without room.
 #[cfg(test)]
 #[test]
 fn a_failed_read_ends_a_parked_rpc_without_counting_a_timeout() {
@@ -7894,21 +7904,28 @@ fn a_failed_read_ends_a_parked_rpc_without_counting_a_timeout() {
     }
     // SAFETY: a switch of the single-threaded test adapter
     unsafe { fixture_gsp_regs(true) };
-    with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[0; 8])], |gsp| {
-        gsp.rpc_seq = 1;
-        let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
-        // SAFETY: moves the test's clock
-        unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
-        // the queue's entries are past the mapping now, and the test has no other way to read them
-        let mapped = core::mem::replace(&mut gsp.shm_bytes, gsp.queues.msgq_entry(0) as usize);
-        let (over, look) = gsp.park_read(ticket);
-        assert!(over && look.is_err());
-        assert_eq!(gsp.park_end(ticket, look, &mut [0; 8]), Some(Err(look.unwrap_err())));
-        assert_eq!(gsp.test_parked(), (false, true, 0));
-        // readable again, the reply is stale and dropped
-        gsp.shm_bytes = mapped;
-        assert_eq!(gsp.drain_events(), 0);
-    });
+    for full_ring in [false, true] {
+        with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[0; 8])], |gsp| {
+            gsp.rpc_seq = 1;
+            let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
+            for event in 0..if full_ring { POSTED_EVENT_RING as u32 } else { 0 } {
+                gsp.test_post_event(1, event);
+            }
+            // SAFETY: moves the test's clock
+            unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
+            let oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            // the queue's entries are past the mapping now, and the test has no other way to read them
+            let mapped = core::mem::replace(&mut gsp.shm_bytes, gsp.queues.msgq_entry(0) as usize);
+            assert!(gsp.park_over(ticket), "full ring {full_ring}");
+            // readable again: the last look finds no reply, and the earlier error is the result
+            gsp.shm_bytes = mapped;
+            assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Err(ENODEV)), "full ring {full_ring}");
+            assert_eq!(gsp.test_parked(), (false, true, 0), "full ring {full_ring}");
+            drop(oom);
+            while gsp.take_posted_event().is_some() {}
+            assert_eq!(gsp.drain_events(), 0);
+        });
+    }
     // SAFETY: as above
     unsafe { fixture_gsp_regs(false) };
 }
@@ -7935,9 +7952,9 @@ fn a_post_after_the_last_look_does_not_hide_a_timeout() {
         unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
         let oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
         let (over, behind_post) = gsp.park_read(ticket);
-        assert_eq!((over, behind_post), (true, Ok(false)));
+        assert_eq!((over, behind_post), (true, false));
         gsp.test_replies_written(late);
-        assert_eq!(gsp.next_is_post(), Some(true));
+        assert_eq!(gsp.next_is_post(), Ok(Some(true)));
         assert_eq!(gsp.park_end(ticket, behind_post, &mut [0; 8]), Some(Err(ETIMEDOUT)));
         assert_eq!(gsp.test_parked(), (false, true, 1));
         drop(oom);

@@ -2865,6 +2865,8 @@ pub enum Parked {
         result: u32,
         len: usize,
     },
+    /// A read of GSP-RM's queue failed with `errno` before the reply came.
+    Failed { ticket: u32, errno: i32 },
 }
 
 impl Parked {
@@ -2884,7 +2886,11 @@ impl Parked {
     /// Takes the request `of` out; `None` when it is not here (the transport was started again).
     pub fn take(&mut self, of: u32) -> Option<Self> {
         match *self {
-            Self::Sent { ticket, .. } | Self::Answered { ticket, .. } if ticket == of => {
+            Self::Sent { ticket, .. }
+            | Self::Answered { ticket, .. }
+            | Self::Failed { ticket, .. }
+                if ticket == of =>
+            {
                 Some(core::mem::take(self))
             }
             _ => None,
