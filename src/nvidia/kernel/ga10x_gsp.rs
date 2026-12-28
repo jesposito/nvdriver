@@ -7253,9 +7253,17 @@ pub(crate) fn gmc_active() -> bool {
 
 /// The zeroed state [`boot`] runs on, or `None` when the allocation fails (nothing touched).
 pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
-    // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context, an
-    // empty `AutoKernelVec`).
-    unsafe { Heap::<Ga10xGsp>::zeroed() }
+    let p = alloc_zeroed(core::mem::size_of::<Ga10xGsp>()).cast::<Ga10xGsp>();
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: `p` is a zeroed allocation of the state's size. All-zero is valid for its fields (integers, bools, raw
+    // pointers, `LinuxDma` = no context, an empty `AutoKernelVec`) but these two, written before any reference exists.
+    unsafe {
+        ptr::addr_of_mut!((*p).parked).write(fw::Parked::Free);
+        ptr::addr_of_mut!((*p).park_buf).write(None);
+        Heap::from_raw(p)
+    }
 }
 
 #[cfg(test)]
