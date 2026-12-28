@@ -3446,7 +3446,10 @@ impl Ga10xGsp {
                 self.ecc_ack_failed = false;
                 continue;
             };
-            self.ecc_ack_tries = self.ecc_ack_tries.saturating_add(1);
+            // a pass while an RPC is parked is one the waiting RPC's lock keeps out: it uses up no try
+            if self.parked == fw::Parked::Free {
+                self.ecc_ack_tries = self.ecc_ack_tries.saturating_add(1);
+            }
             self.ecc_ack_failed = true;
             self.error(
                 b"ECC_NOTIFIER_WRITE_ACK not sent (errno, published, tries)\0",
@@ -3456,9 +3459,8 @@ impl Ga10xGsp {
                 0,
             );
             // A send that published nothing leaves the ack owed: a deferred event pass sends it again
-            // (ga10x_events::retry sees [`Self::ecc_ack_owed`]), up to ECC_ACK_RETRIES passes. While an RPC is parked
-            // the last of them is its collection's, as it is the waiting RPC's while that one holds the lock.
-            if published || (self.ecc_ack_tries >= ECC_ACK_RETRIES && self.parked == fw::Parked::Free) {
+            // (ga10x_events::retry sees [`Self::ecc_ack_owed`]), up to ECC_ACK_RETRIES passes.
+            if published || self.ecc_ack_tries >= ECC_ACK_RETRIES {
                 self.ecc_acks_owed -= 1;
                 self.ecc_ack_tries = 0;
             }
@@ -8061,28 +8063,38 @@ fn a_collection_sends_an_owed_ecc_ack() {
     unsafe { fixture_gsp_regs(false) };
 }
 
-/// Deferred passes that run while an RPC is parked do not use up an owed ack: its collection still sends it.
+/// Deferred passes that run while an RPC is parked use up none of an owed ack's tries: its collection makes the try
+/// the waiting RPC makes, and the ones after that are left.
 #[cfg(test)]
 #[test]
-fn passes_during_a_parked_rpc_leave_the_ack_to_its_collection() {
+fn passes_during_a_parked_rpc_use_up_no_try_of_an_owed_ack() {
     unsafe extern "C" {
         fn fixture_gsp_regs(on: bool);
     }
     // SAFETY: a switch of the single-threaded test adapter
     unsafe { fixture_gsp_regs(true) };
-    with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[2; 8])], |gsp| {
-        let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
-        let (q, sent) = (gsp.queues, gsp.test_cmdq_writes());
-        let read = gsp.shm_rd32(q.cmdq_read_ptr());
-        // no room in the command queue, and the last try a pass has
-        gsp.shm_wr32(q.cmdq_read_ptr(), (sent + 1) % q.count).unwrap();
-        (gsp.ecc_acks_owed, gsp.ecc_ack_tries) = (1, ECC_ACK_RETRIES - 1);
-        gsp.flush_async();
-        assert_eq!((gsp.ecc_acks_owed, gsp.test_cmdq_writes()), (1, sent));
-        gsp.shm_wr32(q.cmdq_read_ptr(), read).unwrap();
-        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Ok((0, 8))));
-        assert_eq!((gsp.ecc_acks_owed, gsp.ecc_ack_tries, gsp.test_cmdq_writes()), (0, 0, sent + 1));
-    });
+    // (tries used before, room in the command queue at the collection) -> (acks owed, tries used) after it
+    for ((tries, room), after) in [((ECC_ACK_RETRIES - 1, true), (0, 0)), ((0, false), (1, 1)), ((ECC_ACK_RETRIES - 1, false), (0, 0))] {
+        with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[2; 8])], |gsp| {
+            let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
+            let (q, sent) = (gsp.queues, gsp.test_cmdq_writes());
+            let read = gsp.shm_rd32(q.cmdq_read_ptr());
+            gsp.shm_wr32(q.cmdq_read_ptr(), (sent + 1) % q.count).unwrap();
+            (gsp.ecc_acks_owed, gsp.ecc_ack_tries) = (1, tries);
+            for _ in 0..2 {
+                gsp.flush_async();
+            }
+            assert_eq!((gsp.ecc_acks_owed, gsp.ecc_ack_tries, gsp.test_cmdq_writes()), (1, tries, sent));
+            if room {
+                gsp.shm_wr32(q.cmdq_read_ptr(), read).unwrap();
+            }
+            assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Ok((0, 8))));
+            assert_eq!((gsp.ecc_acks_owed, gsp.ecc_ack_tries), after, "tries {tries}, room {room}");
+            assert_eq!(gsp.test_cmdq_writes(), sent + u32::from(room));
+            gsp.shm_wr32(q.cmdq_read_ptr(), read).unwrap();
+            (gsp.ecc_acks_owed, gsp.ecc_ack_tries, gsp.ecc_ack_failed) = (0, 0, false);
+        });
+    }
     // SAFETY: as above
     unsafe { fixture_gsp_regs(false) };
 }
