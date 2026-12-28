@@ -737,7 +737,8 @@ Existing entries keep their original numbers.
   when its reply is lost, or its object was freed during the wait, the control fails, also if a new object has the
   handle by then. The file's owner and its access to GPUs are those from before the wait, as in SD-278.
   One request per GPU waits this way; others wait under the lock, as do all on the R620 firmware interface and with
-  `gtt_evict_mapped=1`.
+  `gtt_evict_mapped=1`. An owed `ECC_NOTIFIER_WRITE_ACK` keeps its eight counted tries, made by the same RPCs, but
+  an RPC that runs during the wait makes its try before the waiting control's, not after it.
 - **Why:** each Vulkan process sends `0x2080a0d1` ten times a second. On one GA102 it made up 40 % of the time that the
   lock was held (0.67 ms on average, 2 ms at most), and the display tick waited behind it for up to 6.6 ms (#1866).
 - **Stock's likely reason:** guess: its reader lock gives the same relief and needs no second run.

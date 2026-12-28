@@ -3455,14 +3455,17 @@ impl Ga10xGsp {
                 continue;
             };
             self.ecc_ack_tries = self.ecc_ack_tries.saturating_add(u8::from(counted));
+            // one line for a run of passes that do not count: they come every 1 ms while the RPC is parked
+            if counted || !self.ecc_ack_failed {
+                self.error(
+                    b"ECC_NOTIFIER_WRITE_ACK not sent (errno, published, tries)\0",
+                    e as u64,
+                    u64::from(published),
+                    u64::from(self.ecc_ack_tries),
+                    0,
+                );
+            }
             self.ecc_ack_failed = true;
-            self.error(
-                b"ECC_NOTIFIER_WRITE_ACK not sent (errno, published, tries)\0",
-                e as u64,
-                u64::from(published),
-                u64::from(self.ecc_ack_tries),
-                0,
-            );
             // A send that published nothing leaves the ack owed: a deferred event pass sends it again
             // (ga10x_events::retry sees [`Self::ecc_ack_owed`]), up to ECC_ACK_RETRIES passes.
             if published || self.ecc_ack_tries >= ECC_ACK_RETRIES {
@@ -8107,6 +8110,7 @@ fn a_collection_counts_its_own_failed_ack_sends() {
 fn passes_during_a_parked_rpc_use_up_no_try_of_an_owed_ack() {
     unsafe extern "C" {
         fn fixture_gsp_regs(on: bool);
+        fn fixture_ga10x_errors() -> core::ffi::c_ulong;
     }
     // SAFETY: a switch of the single-threaded test adapter
     unsafe { fixture_gsp_regs(true) };
@@ -8118,12 +8122,14 @@ fn passes_during_a_parked_rpc_use_up_no_try_of_an_owed_ack() {
             let read = gsp.shm_rd32(q.cmdq_read_ptr());
             gsp.shm_wr32(q.cmdq_read_ptr(), (sent + 1) % q.count).unwrap();
             (gsp.ecc_acks_owed, gsp.ecc_ack_tries) = (1, tries);
-            let at = now_ns();
-            for _ in 0..2 {
+            // SAFETY: reads the adapter's count of logged errors
+            let (at, logged) = (now_ns(), unsafe { fixture_ga10x_errors() });
+            for _ in 0..5 {
                 gsp.flush_async_deferred();
             }
-            // a wait for room is 1 s of the adapter's clock
+            // a wait for room is 1 s of the adapter's clock; the run of passes logs one line
             assert!(now_ns() - at < 500_000_000);
+            assert_eq!(unsafe { fixture_ga10x_errors() }, logged + 1);
             assert_eq!((gsp.ecc_acks_owed, gsp.ecc_ack_tries, gsp.test_cmdq_writes()), (1, tries, sent));
             if room {
                 gsp.shm_wr32(q.cmdq_read_ptr(), read).unwrap();
