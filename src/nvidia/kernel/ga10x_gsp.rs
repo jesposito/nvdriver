@@ -7994,6 +7994,40 @@ fn a_parked_look_leaves_an_incomplete_message_to_the_synchronous_wait() {
     unsafe { fixture_gsp_regs(false) };
 }
 
+/// A short message that an expired collection left in the queue is ended by the next synchronous RPC, with that
+/// reader's 1 s, and the RPC gets its reply from behind it.
+#[cfg(test)]
+#[test]
+fn the_next_rpc_ends_a_message_an_expired_collection_left() {
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+        fn fixture_clock_advance(ns: u64);
+    }
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let control = function::GSP_RM_CONTROL;
+    with_test_rm_replies(&[(control, &[1; 8]), (control, &[2; 8])], |gsp| {
+        // 8 pages claimed in a one-page element, with 2 pages in the queue
+        let rpc_length = gsp.queues.msgq_entry(0) + fw::element_header_bytes(RPC_ABI) as u64 + 8;
+        gsp.shm_wr32(rpc_length, 8 * GSP_PAGE as u32).unwrap();
+        gsp.rpc_seq = 7;
+        let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+        // SAFETY: moves the test's clock
+        unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Err(ETIMEDOUT)));
+        assert_eq!((gsp.shm_rd32(gsp.queues.msgq_read_ptr()), gsp.test_parked()), (0, (false, true, 0)));
+        // an event pass leaves it too
+        assert_eq!((gsp.drain_events(), gsp.shm_rd32(gsp.queues.msgq_read_ptr())), (0, 0));
+        gsp.rpc_seq = 1;
+        let (at, mut reply) = (now_ns(), [0u8; 8]);
+        assert_eq!((gsp.rpc(control, &[0; 8], &mut reply), reply), (Ok((0, 8)), [2; 8]));
+        assert!(now_ns() - at >= 1_000_000_000 && gsp.running && !gsp.has_pending_msgq());
+        assert_eq!(gsp.rpc_timeouts, 0);
+    });
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
 /// A collection that begins with time left is the synchronous wait from there, to the request's own deadline. One that
 /// begins late counts a timeout of GSP-RM only when its look read the queue to its end.
 #[cfg(test)]
