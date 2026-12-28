@@ -4063,7 +4063,10 @@ impl Ga10xGsp {
     pub fn park_collect(&mut self, ticket: u32, rx: &mut [u8]) -> Option<Result<(u32, usize), i32>> {
         // the queue may have moved on, or room come, since the caller's last look
         let (_, stop, late) = self.park_read(ticket, true);
-        self.park_end(ticket, stop, late, rx)
+        let result = self.park_end(ticket, stop, late, rx);
+        // as after the synchronous wait: what a message asked for while it was read
+        self.flush_async();
+        result
     }
 
     /// [`Self::park_collect`] after its look, which stopped at `stop` and began after the request's time when `late`.
@@ -8008,14 +8011,14 @@ fn a_parked_request_ends_as_the_synchronous_wait_or_by_its_late_look() {
         assert_eq!(gsp.test_parked(), (false, true, 1));
         gsp.rpc_timeouts = 0;
     });
-    // heads that each take the reader's 1 s do not carry the collection past the request's deadline to the reply
+    // heads that each take the reader's 1 s do not carry the collection past the request's deadline to its reply
     let replies = [(control, &[1u8; 8][..]); RPC_TIMEOUT_MS as usize / 1000 + 3];
     with_test_rm_replies(&replies, |gsp| {
         let hdr = fw::element_header_bytes(RPC_ABI);
         for at in 0..replies.len() as u32 - 1 {
             gsp.shm_wr32(gsp.queues.msgq_entry(at) + hdr as u64 + 8, (fw::MAX_ELEMENT_BYTES - hdr) as u32).unwrap();
         }
-        gsp.rpc_seq = replies.len() as u32;
+        gsp.rpc_seq = replies.len() as u32 - 1;
         let sent = now_ns();
         let ticket = gsp.park_send(control, &[0; 8]).unwrap();
         assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Err(ETIMEDOUT)));
@@ -8033,6 +8036,26 @@ fn a_parked_request_ends_as_the_synchronous_wait_or_by_its_late_look() {
             gsp.rpc_timeouts = 0;
         });
     }
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// The collection sends an ack that a read left owed, as the synchronous RPC does after its wait.
+#[cfg(test)]
+#[test]
+fn a_collection_sends_an_owed_ecc_ack() {
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+    }
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[2; 8])], |gsp| {
+        let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
+        let sent = gsp.test_cmdq_writes();
+        gsp.ecc_acks_owed = 1;
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Ok((0, 8))));
+        assert_eq!((gsp.ecc_acks_owed, gsp.test_cmdq_writes()), (0, sent + 1));
+    });
     // SAFETY: as above
     unsafe { fixture_gsp_regs(false) };
 }
