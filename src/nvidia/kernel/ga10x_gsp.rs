@@ -3935,7 +3935,8 @@ impl Ga10xGsp {
             self.park_buf = Some(Bytes::zeroed(fw::MAX_ELEMENT_BYTES).map_err(|e| (e, false))?);
         }
         let seq = fw::LargeRpcIo::take_seq(self);
-        self.push(function, tx, seq).map_err(|e| (e, false))?;
+        // only into the room there is now: the caller sends under the lock when there is none, and waits there once
+        self.push_with(function, tx, seq, true).map_err(|e| (e, false))?;
         let ticket = TICKETS.fetch_add(1, Relaxed);
         let deadline_ns = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
         self.parked = fw::Parked::Sent { ticket, function, seq, deadline_ns };
@@ -7896,6 +7897,31 @@ fn a_parked_reply_behind_a_post_without_room_is_no_timeout() {
         assert!(!gsp.has_pending_msgq());
         let last = core::iter::from_fn(|| gsp.take_posted_event()).last().unwrap();
         assert_eq!((last.client, last.event), (2, 0x100));
+    });
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// A new state has no parked request and no buffer for one. A request is not parked when the command queue has no
+/// room now: there is no wait for room, and nothing is published.
+#[cfg(test)]
+#[test]
+fn a_full_command_queue_parks_nothing_and_does_not_wait() {
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+    }
+    // SAFETY: a switch of the single-threaded test adapter; its clock moves only with a sleep
+    unsafe { fixture_gsp_regs(true) };
+    with_test_rm_replies(&[], |gsp| {
+        assert_eq!(gsp.test_parked(), (false, false, 0));
+        let (q, at) = (gsp.queues, now_ns());
+        let written = gsp.shm_rd32(q.cmdq_write_ptr());
+        gsp.shm_wr32(q.cmdq_read_ptr(), (written + 1) % q.count).unwrap();
+        assert_eq!(gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]), Err((ETIMEDOUT, false)));
+        // a wait for room is 1 s of the adapter's clock
+        assert!(now_ns() - at < 500_000_000 && gsp.shm_rd32(q.cmdq_write_ptr()) == written);
+        assert_eq!(gsp.test_parked().0, false);
+        gsp.shm_wr32(q.cmdq_read_ptr(), written).unwrap();
     });
     // SAFETY: as above
     unsafe { fixture_gsp_regs(false) };
