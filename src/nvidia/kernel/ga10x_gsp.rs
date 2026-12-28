@@ -4075,8 +4075,10 @@ impl Ga10xGsp {
         // the queue may have moved on, or room come, since the caller's last look
         let (_, stop, late) = self.park_read(ticket, true);
         let result = self.park_end(ticket, stop, late, rx);
-        // as after the synchronous wait: what a message asked for while it was read
-        self.flush_async();
+        // as after the synchronous wait: what a message asked for while it was read. Not for a ticket that is not here.
+        if result.is_some() {
+            self.flush_async();
+        }
         result
     }
 
@@ -8064,8 +8066,15 @@ fn a_collection_sends_an_owed_ecc_ack() {
         let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
         let sent = gsp.test_cmdq_writes();
         gsp.ecc_acks_owed = 1;
+        // a ticket that is not here, or one collected before, ends nothing and sends nothing
+        assert_eq!(gsp.park_collect(ticket.wrapping_add(1), &mut [0; 8]), None);
+        assert_eq!((gsp.ecc_acks_owed, gsp.test_cmdq_writes()), (1, sent));
         assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Ok((0, 8))));
         assert_eq!((gsp.ecc_acks_owed, gsp.test_cmdq_writes()), (0, sent + 1));
+        gsp.ecc_acks_owed = 1;
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), None);
+        assert_eq!((gsp.ecc_acks_owed, gsp.test_cmdq_writes()), (1, sent + 1));
+        gsp.ecc_acks_owed = 0;
     });
     // SAFETY: as above
     unsafe { fixture_gsp_regs(false) };
