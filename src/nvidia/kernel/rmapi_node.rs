@@ -17012,9 +17012,15 @@ unsafe fn with_unlocked_control_wait(node: *mut Node, top: (*mut u8, usize), run
         let sent_for = object(node);
         // Uninterruptible, as the wait under the lock is. The request has its own deadline.
         poll_pausing(u64::MAX / 2000, crate::gsp_route::control_wait_over(gpu, ticket), || pause_without_lock());
-        if sent_for.is_none() || object(node) != sent_for {
-            // The second run then finds no reply, and fails without sending.
+        let now = object(node);
+        if sent_for.is_none() || now != sent_for {
+            // The reply was for an object that is gone. The second run fails at the lookup, without sending.
             crate::gsp_route::control_wait_abandon(gpu, ticket);
+            if now.is_some() && top.1 >= 32 {
+                // nothing runs for the object that has the handle now
+                nv_rs_core::le::idx::put_u32(block(top.0, top.1), 28, nv_rs_core::rmapi::status::INVALID_STATE.0);
+                return result;
+            }
         }
         (*node).classes.control_wait = owed;
         let result = run();
