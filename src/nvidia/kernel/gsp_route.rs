@@ -24627,16 +24627,26 @@ mod tests {
         });
     }
 
+    /// Nor with `gtt_evict_mapped=1`, whatever `lock_park` says.
     #[test]
     fn a_control_does_not_park_without_lock_park() {
         use crate::rmapi_node::test_locks::UNLOCKS;
-        with_park_programs(false, &[(fw::function::GSP_RM_CONTROL, &park_reply(0x11))], |node, written| {
-            park_gsp().test_replies_written(written);
-            let before = UNLOCKS.get();
-            assert_eq!(park_control(node, 0, 1), (0, 0x11));
-            assert_eq!(UNLOCKS.get(), before);
-            assert_eq!(park_gsp().test_parked(), (false, false, 0));
-        });
+        unsafe extern "C" {
+            fn fixture_evict_mapped(on: bool);
+        }
+        for (lock_park, evict_mapped) in [(false, false), (true, true)] {
+            with_park_programs(lock_park, &[(fw::function::GSP_RM_CONTROL, &park_reply(0x11))], |node, written| {
+                // SAFETY: a fixture switch; the kernel-unit tests run on one thread.
+                unsafe { fixture_evict_mapped(evict_mapped) };
+                park_gsp().test_replies_written(written);
+                let before = UNLOCKS.get();
+                assert_eq!(park_control(node, 0, 1), (0, 0x11));
+                // SAFETY: as above.
+                unsafe { fixture_evict_mapped(false) };
+                assert_eq!(UNLOCKS.get(), before, "gtt_evict_mapped {evict_mapped}");
+                assert_eq!(park_gsp().test_parked(), (false, false, 0));
+            });
+        }
     }
 
     /// Another thread frees the client while its control waits. The free reads the control's reply, which reaches
