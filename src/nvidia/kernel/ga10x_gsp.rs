@@ -3427,11 +3427,19 @@ impl Ga10xGsp {
     /// (`_issueRpcAsync`). Called once the message has been handled (the element scratch is free again), and by the
     /// event pass for the requests that waited behind RCs. The first failed send ends the call.
     pub(crate) fn flush_async(&mut self) {
-        self.flush_async_with(false);
+        self.flush_async_with(false, true);
     }
 
-    /// [`Self::flush_async`]; with `no_wait` each send takes only the command-queue room there is now.
-    fn flush_async_with(&mut self, no_wait: bool) {
+    /// [`Self::flush_async`] from a deferred pass. While an RPC is parked it is a pass that the waiting RPC's lock
+    /// keeps out: it takes only the room there is now, and a send that fails uses up none of the ack's tries.
+    pub(crate) fn flush_async_deferred(&mut self) {
+        let parked = self.parked != fw::Parked::Free;
+        self.flush_async_with(parked, !parked);
+    }
+
+    /// [`Self::flush_async`]; with `no_wait` each send takes only the command-queue room there is now, and only a
+    /// `counted` one that fails uses up a try.
+    fn flush_async_with(&mut self, no_wait: bool, counted: bool) {
         if !self.ecc_ack_owed() {
             return;
         }
@@ -3446,10 +3454,7 @@ impl Ga10xGsp {
                 self.ecc_ack_failed = false;
                 continue;
             };
-            // a pass while an RPC is parked is one the waiting RPC's lock keeps out: it uses up no try
-            if self.parked == fw::Parked::Free {
-                self.ecc_ack_tries = self.ecc_ack_tries.saturating_add(1);
-            }
+            self.ecc_ack_tries = self.ecc_ack_tries.saturating_add(u8::from(counted));
             self.ecc_ack_failed = true;
             self.error(
                 b"ECC_NOTIFIER_WRITE_ACK not sent (errno, published, tries)\0",
@@ -3479,7 +3484,7 @@ impl Ga10xGsp {
     /// [`ECC_ACK_RETRIES`], so one pass makes at most one that fails.
     pub(crate) fn flush_new_ecc_acks(&mut self) {
         if !self.ecc_ack_failed {
-            self.flush_async();
+            self.flush_async_deferred();
         } else if self.ecc_ack_owed() {
             // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's delayed
             // event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any context.
@@ -3494,7 +3499,7 @@ impl Ga10xGsp {
     /// as [`Self::flush_new_ecc_acks`] does.
     fn flush_ecc_acks_in_poll(&mut self) {
         if !self.ecc_ack_failed {
-            self.flush_async_with(true);
+            self.flush_async_with(true, true);
         } else if self.ecc_ack_owed() {
             // SAFETY: as in `flush_new_ecc_acks`.
             unsafe { nv_rs_rmapi_engine_events_later() };
@@ -3866,7 +3871,7 @@ impl Ga10xGsp {
                 drained += 1;
             }
         }
-        self.flush_async();
+        self.flush_async_deferred();
         if self.running && self.msgq_used() >= 1 {
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
@@ -3911,7 +3916,7 @@ impl Ga10xGsp {
                 StatusRecord::Awaited | StatusRecord::Ignored => {}
             }
         }
-        self.flush_async();
+        self.flush_async_deferred();
         // a record that cannot be read is retried by a few deferred passes, not every millisecond for ever
         if self.has_pending_msgq() && self.gmc_rx_stalls < GMC_RX_STALL_RETRIES {
             unsafe { nv_rs_rmapi_engine_events_later() };
@@ -8063,8 +8068,40 @@ fn a_collection_sends_an_owed_ecc_ack() {
     unsafe { fixture_gsp_regs(false) };
 }
 
-/// Deferred passes that run while an RPC is parked use up none of an owed ack's tries: its collection makes the try
-/// the waiting RPC makes, and the ones after that are left.
+/// An ack that an event asks for while the collection reads uses up tries as in the synchronous RPC: one for the send
+/// from within the read, one for the send after it.
+#[cfg(test)]
+#[test]
+fn a_collection_counts_its_own_failed_ack_sends() {
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+    }
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let abi = nv_rs_core::gpu::gsp_event::active();
+    // the event that asks for the ack: its own from 615.71.09, before that an RC of the fast path
+    let mut rc = [0u8; 64];
+    let asks = abi.event("ECC_POSSIBLE_ERR_FAST_PATH").unwrap_or_else(|| {
+        fw::wr32(&mut rc, 16, nv_rs_core::gpu::gsp_xid::XID_FAST_PATH).unwrap();
+        abi.event("RC_TRIGGERED").unwrap()
+    });
+    with_test_rm_replies(&[(asks, &rc), (function::GSP_RM_CONTROL, &[2; 8])], |gsp| {
+        gsp.rpc_seq = 1;
+        let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
+        let (q, sent) = (gsp.queues, gsp.test_cmdq_writes());
+        let read = gsp.shm_rd32(q.cmdq_read_ptr());
+        gsp.shm_wr32(q.cmdq_read_ptr(), (sent + 1) % q.count).unwrap();
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Ok((0, 8))));
+        assert_eq!((gsp.ecc_acks_owed, gsp.ecc_ack_tries, gsp.test_cmdq_writes()), (1, 2, sent));
+        gsp.shm_wr32(q.cmdq_read_ptr(), read).unwrap();
+        (gsp.ecc_acks_owed, gsp.ecc_ack_tries, gsp.ecc_ack_failed) = (0, 0, false);
+    });
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// Deferred passes that run while an RPC is parked do not wait for room and use up none of an owed ack's tries: its
+/// collection makes the try the waiting RPC makes, and the ones after that are left.
 #[cfg(test)]
 #[test]
 fn passes_during_a_parked_rpc_use_up_no_try_of_an_owed_ack() {
@@ -8081,9 +8118,12 @@ fn passes_during_a_parked_rpc_use_up_no_try_of_an_owed_ack() {
             let read = gsp.shm_rd32(q.cmdq_read_ptr());
             gsp.shm_wr32(q.cmdq_read_ptr(), (sent + 1) % q.count).unwrap();
             (gsp.ecc_acks_owed, gsp.ecc_ack_tries) = (1, tries);
+            let at = now_ns();
             for _ in 0..2 {
-                gsp.flush_async();
+                gsp.flush_async_deferred();
             }
+            // a wait for room is 1 s of the adapter's clock
+            assert!(now_ns() - at < 500_000_000);
             assert_eq!((gsp.ecc_acks_owed, gsp.ecc_ack_tries, gsp.test_cmdq_writes()), (1, tries, sent));
             if room {
                 gsp.shm_wr32(q.cmdq_read_ptr(), read).unwrap();
