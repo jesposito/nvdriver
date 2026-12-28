@@ -3877,7 +3877,7 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
 {extract_function(source, "static bool kms_train_hdmi_frl_gsp(")}
 {extract_function(source, "static void kms_flush_hdmi_sinks_locked(")}
 {extract_function(source, "static bool kms_hdmi_hpd_pending(")}
-{extract_function(source, "static void kms_expire_hdmi_locked(")}
+{extract_function(source, "static u32 kms_expire_hdmi_locked(")}
 {extract_function(source, "static int kms_hold_hdmi(")}
 {extract_function(source, "static void kms_update_hdmi_sinks_locked(")}
 {query_fn}
@@ -4291,6 +4291,15 @@ int main(void) {{
     assert(!kms_hold_hdmi(&dev, queued.dpy_id, true, queued.dpy_id));
     assert(!kms_commit_head(&dev, &queued) && hw_calls == 2);
     assert(!kms_hold_hdmi(&dev, queued.dpy_id, false, 0));
+
+    /* A plug event that only the hold consumes still fails that commit.
+     * The submitter's retry is checked against the retired sink. */
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0, queued.dpy_id);
+    assert(kms_hold_hdmi(&dev, queued.dpy_id, true, queued.dpy_id) == -EBUSY);
+    assert(!dev.hdmi.pins[13] && !dev.hdmi_link[13].max_tmds_mhz);
+    assert(!kms_hold_hdmi(&dev, queued.dpy_id, true, queued.dpy_id));
+    assert(!kms_hold_hdmi(&dev, queued.dpy_id, false, 0));
+    assert(!sample_drm_edid(&dev, queued.dpy_id, edid, sizeof(edid), &len));
 
     /* A different DRM sample on the same connection must wait for
      * the submitted flips. It cannot revoke either of their holds. */

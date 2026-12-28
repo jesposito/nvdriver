@@ -4097,28 +4097,32 @@ static bool kms_hdmi_hpd_pending(struct nv_rs_kms_device *dev, u32 dpy_id)
 /* An unplug and a plug can coalesce into one notification for the
  * same display ID. Recorded IRQs supersede a sampled EDID even if the
  * following GET_CONNECT_STATE shows the same connected mask. */
-static void kms_expire_hdmi_locked(struct nv_rs_kms_device *dev)
+static u32 kms_expire_hdmi_locked(struct nv_rs_kms_device *dev)
 {
 	u32 changed = atomic_xchg(&dev->hdmi_changed, 0);
 
 	if (changed)
 		nv_rs_nvkms_hdmi_hotplug(&dev->hdmi, changed);
+	return changed;
 }
 
 /* The submitter and the commit worker need not be the same task.
  * Hold the sink IDs, never a mutex, across the atomic helper. */
 static int kms_hold_hdmi(struct nv_rs_kms_device *dev, u32 mask, bool hold, u32 retry_mask)
 {
+	u32 changed;
 	int rc;
 
 	mutex_lock(&dev->conn_probe_lock);
-	kms_expire_hdmi_locked(dev);
+	changed = kms_expire_hdmi_locked(dev);
 	retry_mask &= mask & dev->hdmi.connected;
 	if (hold && (dev->hdmi.retry & retry_mask))
 		nv_rs_nvkms_hdmi_retry(&dev->hdmi, retry_mask);
 	kms_flush_hdmi_sinks_locked(dev);
-	rc = nv_rs_nvkms_hdmi_hold(&dev->hdmi, mask, hold,
-				    dev->caps.is_gsp_rm && dev->connector_probe_ok);
+	/* The submitter checked against the sink that this plug event retired. */
+	rc = hold && (changed & mask) ? -EBUSY :
+		nv_rs_nvkms_hdmi_hold(&dev->hdmi, mask, hold,
+				      dev->caps.is_gsp_rm && dev->connector_probe_ok);
 	if (!hold) {
 		(void)WARN_ON_ONCE(rc);
 		kms_flush_hdmi_sinks_locked(dev);
